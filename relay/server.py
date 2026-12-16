@@ -35,7 +35,7 @@ from relay.streams import address, close, splice
 log = logging.getLogger("relay")
 
 #: An exact name an install may register: a node's TLS name.
-EXACT = re.compile(r"^[a-z0-9-]{1,63}\.id\.decentai$")
+EXACT = re.compile(r"^[a-z0-9-]{1,63}\.(?:id|registrar|api|runtime|sandbox|edge)\.decentai$")
 #: The label before the relay's domain: <name> or <name>-<word>.
 LABEL = re.compile(r"^(?P<name>[a-z0-9]{1,63})(?:-[a-z0-9-]+)?$")
 _HOST = re.compile(r"^[a-z0-9.-]{1,253}$")

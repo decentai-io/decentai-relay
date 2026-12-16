@@ -2,7 +2,7 @@
 
     {"op": "register", "key": "…"}
         -> {"op": "registered", "name": "…", "secret": "…", "domain": "…"}, closed
-    {"op": "hello", "v": 1, "name": "…", "secret": "…", "names": ["<id>.id.decentai"]}
+    {"op": "hello", "v": 1, "name": "…", "secret": "…", "names": ["<id>.<kind>.decentai"]}
         -> {"op": "ready", "hosts": […]}, the connection kept as the install's tunnel
     relay -> {"op": "open", "stream": "<id>", "host": "<sni>"} for each public connection
     {"op": "join", "name": "…", "secret": "…", "stream": "<id>"} on a new connection,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("relay")
 
 VERSION = 1
-EXACT = re.compile(r"^[a-z0-9-]{1,63}\.id\.decentai$")
+EXACT = re.compile(r"^[a-z0-9-]{1,63}\.(?:id|registrar|api|runtime|sandbox|edge)\.decentai$")
 
 
 @dataclass
@@ -245,7 +245,7 @@ class Control:
         for host in names:
             host = host.lower().rstrip(".") if isinstance(host, str) else ""
             if not EXACT.match(host):
-                return "", "an exact name is <id>.id.decentai"
+                return "", "an exact name is <id>.<kind>.decentai"
             wanted.append(host)
         taken = self.relay.store.bind(claimed, sorted(set(wanted)))
         if taken:

@@ -114,7 +114,8 @@ one minute.
 
 ### 4.3 Exact names
 
-An exact name has the form `<id>.id.decentai` (`<id>` is `[a-z0-9-]{1,63}`). It lets a server whose
+An exact name has the form `<id>.<kind>.decentai`, where `<id>` is `[a-z0-9-]{1,63}` and `<kind>` is one
+of `registrar`, `api`, `runtime`, `sandbox`, `edge`, or `id` (the form of DecentAI's earlier engine). It lets a server whose
 certificate carries a non-public name (such as a DecentAI node, whose name comes from its deployment's
 own certificate authority) be reached through the relay with that certificate unchanged.
 
@@ -200,7 +201,7 @@ The reference client reads a JSON file (`remote.json`). Only `relay`, `name` and
 - `targets`: where each host's streams go (`host:port` of a TLS server); `"*"` for every other host.
 - `forwards`: plain TCP listeners on `0.0.0.0:<port>` that connect to `host:port`.
 - `names`: exact names to bind, besides those read from `identity`.
-- `identity`: a DecentAI identity folder whose certificate's `*.id.decentai` names are bound and whose
+- `identity`: a DecentAI identity folder whose certificate's `<id>.<kind>.decentai` names are bound and whose
   streams go to `target`. The client re-reads it every 60 seconds and says `hello` again when it changes.
 - `insecure_ca`: trust this CA, instead of the system's, for the relay's certificate. For tests and
   private relays.

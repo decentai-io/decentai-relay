@@ -3,6 +3,8 @@
 A relay that lets a computer behind NAT be reached at a public HTTPS address, without opening a port
 and without the relay ever seeing the traffic. The DecentAI app uses it for **Reach from anywhere**:
 your phone, a browser anywhere, or another computer reaches DecentAI running at home.
+A DecentAI deployment's nodes use it too: a runtime, a sandbox or any node but the registrar
+that nothing can connect to is reached through it, by the exact name in its certificate.
 
 - **End-to-end TLS.** The relay reads only the server name a connection asks for, and passes the
   connection through unopened to the computer that owns that name. Certificates and keys stay on that

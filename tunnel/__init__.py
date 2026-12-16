@@ -11,6 +11,6 @@ Python's standard library and nothing else.
 
 from tunnel.client import Settings, Tunnel, TunnelError, discover_names, endpoint, register
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 __all__ = ["Settings", "Tunnel", "TunnelError", "discover_names", "endpoint", "register", "VERSION"]

@@ -9,7 +9,7 @@ deployment's issuer.
 
     Tunnel("/state/remote.json").run()       until stopped
     register("relay.example.net", key)      a name and its secret, once
-    discover_names("/node/runtime")          the <id>.id.decentai names of a node's certificate
+    discover_names("/node/runtime")          the <id>.<kind>.decentai names of a node's certificate
     main(["--config", "/state/remote.json"]) holds the connection: python -m tunnel run
 
 remote.json:
@@ -18,7 +18,7 @@ remote.json:
      "name": "…", "secret": "…", "domain": "relay.example.net",
      "targets": {"<host>": "<service>:<port>", "*": "<service>:<port>"},
      "forwards": {"<port>": "<host>:<port>"},
-     "names": ["<id>.id.decentai"],          exact names to register, besides
+     "names": ["<id>.<kind>.decentai"],      exact names to register, besides
      "identity": {"folder": "<folder>",      those of the node certificate in this
                   "target": "<service>:<port>"},  identity folder, which go to this target
      "insecure_ca": "<pem path>"}            trust this CA for the relay, not the system's
@@ -53,7 +53,7 @@ VERSION = 1
 #: The certificate file of a DecentAI identity folder (communication/identity.py).
 NODE_FILE = "node.pem"
 ID_SUFFIX = ".id.decentai"
-EXACT = re.compile(r"^[a-z0-9-]{1,63}\.id\.decentai$")
+EXACT = re.compile(r"^[a-z0-9-]{1,63}\.(?:id|registrar|api|runtime|sandbox|edge)\.decentai$")
 LINE = 64 * 1024
 CHUNK = 64 * 1024
 
@@ -188,7 +188,7 @@ _PEM = re.compile(rb"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----",
 
 
 def discover_names(identity_folder: str | Path) -> list[str]:
-    """The <id>.id.decentai names in the certificate of a DecentAI identity
+    """The <id>.<kind>.decentai names in the certificate of a DecentAI identity
     folder's node.pem (its first certificate: the node's own), sorted; [] when
     there is no readable certificate."""
     try:

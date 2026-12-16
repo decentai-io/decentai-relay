@@ -1,7 +1,7 @@
 """What the relay keeps, in SQLite: the installs it registered and the exact names they own.
 
     installs   name, the SHA-256 of its secret, created, last seen
-    names      an exact name (<id>.id.decentai) and the install it is bound to, for good
+    names      an exact name (<id>.<kind>.decentai) and the install it is bound to, for good
 
 A secret is 256 random bits, so one round of SHA-256 is enough to keep
 it from being read back out of the file. No row is ever deleted: a name,

@@ -153,8 +153,8 @@ def test_names_are_ten_characters_never_given_twice_and_secrets_are_kept_hashed(
     assert not any(install["secret"].encode() in kept for install in installs)
 
 
-def test_an_exact_name_belongs_to_the_first_install_that_registers_it(pki, tmp_path):
-    exact = "node-one.id.decentai"
+@pytest.mark.parametrize("exact", ["node-one.id.decentai", "runtime-3f9c0a.runtime.decentai"])
+def test_an_exact_name_belongs_to_the_first_install_that_registers_it(pki, tmp_path, exact):
 
     async def scenario():
         relay = await start_relay(pki, tmp_path)
