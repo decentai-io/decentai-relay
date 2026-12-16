@@ -39,8 +39,15 @@ Everything else, including running it without the script: [docs/running.md](docs
 
 ## Use one
 
-In the DecentAI app, **Reach from anywhere**, and type the relay's name. For anything else that speaks
-TLS:
+A DecentAI node that nothing can connect to is added with the relay's name. Where the relay asks for
+a registration key (`--keys`), the node's source holds it as the item `relay-key`:
+
+```sh
+sudo decentai add sandbox --from <join text> --relay relay.example.net
+```
+
+In the DecentAI desktop app, **Reach from anywhere**, and type the relay's name. For anything else that
+speaks TLS:
 
 ```sh
 python -m tunnel register relay.example.net --to 127.0.0.1:8443
