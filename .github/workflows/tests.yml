@@ -15,8 +15,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: The relay and the tunnel, end to end
+          python-version: "3.14"
+      - name: The relay, end to end
         run: |
           pip install --quiet pytest cryptography
           python -m pytest tests -q
@@ -25,4 +25,4 @@ jobs:
       - name: The image builds and starts
         run: |
           docker build -t decentai-relay:test .
-          docker run --rm --entrypoint python3 decentai-relay:test -m tunnel --version
+          docker run --rm --entrypoint python3 decentai-relay:test -c "import relay.server; print(relay.VERSION)"

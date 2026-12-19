@@ -1,7 +1,8 @@
 # Security
 
-A relay is trusted to pass people's encrypted connections through without opening them, and to keep
-one install's name from being taken by another. A weakness in either matters more than any other bug.
+A relay is trusted to pass encrypted connections through without opening them, to serve only the nodes
+of the deployments its operator chose, and to keep one node's name from being taken by another. A
+weakness in any of these matters more than any other bug.
 
 ## Reporting a vulnerability
 
@@ -13,11 +14,13 @@ fix or a plan before any public disclosure.
 ## What counts
 
 - The relay terminating, reading or altering a connection for any host but its own name.
-- A connection reaching an install other than the one that owns the name it asked for.
-- Taking over another install's name or exact name, or joining its streams, without its secret.
-- A secret, or a byte of a stream, written to the relay's log or store in a form that reveals it.
-- One install, or anyone on the internet, stopping the relay from serving others with little effort.
-- The tunnel client connecting a stream anywhere its configuration does not say.
+- A connection reaching a node other than the one that owns the name it asked for, or another
+  deployment's edge than the address it asked for.
+- A tunnel or a join accepted from anyone without a certificate that validates to the roots of a
+  deployment the relay serves, or for a node name that isn't the hash of the certificate's key.
+- Taking over another node's name or a deployment's address, or joining its streams.
+- A byte of a stream written to the relay's log.
+- One node, or anyone on the internet, stopping the relay from serving others with little effort.
 
 ## Out of scope
 

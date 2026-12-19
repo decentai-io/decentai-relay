@@ -3,13 +3,11 @@
     RELAY_DOMAIN         the relay's name, such as relay.example.net (required)
     RELAY_CERT           the PEM file of its own certificate, for that name alone (required)
     RELAY_KEY            the PEM file of that certificate's key (required)
-    RELAY_REGISTRATION   open (the default) or key
-    RELAY_KEYS           with key: a file of registration keys, one per line
-    RELAY_DATA           where relay.db is kept; /data
+    RELAY_DEPLOYMENTS    the directory of the deployments it serves: each one's roots, <name>.pem; /deployments
     RELAY_PUBLIC_PORT    443
     RELAY_HTTP_PORT      80
     RELAY_LISTEN         the address both listen on; every address when unset
-    RELAY_ACME           where certbot's webroot challenges are served from; $RELAY_DATA/acme
+    RELAY_ACME           where certbot's webroot challenges are served from; /data/acme
     RELAY_LOG            the log's level; INFO
 """
 

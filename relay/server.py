@@ -1,15 +1,16 @@
 """The relay's public ports.
 
     :443   the ClientHello's server name is read and the connection passed
-           on unopened: the relay's own name to its control server, an
-           install's names to that install's tunnel; anything else closed
+           on unopened: the relay's own name to its control server, a
+           deployment's address to one of its edges' tunnels, a node's own
+           name to that node's tunnel; anything else closed
     :80    a redirect to https for the same host, and the relay's own
            ACME challenge files, so that its certificate renews by webroot
 
-The control server listens on 127.0.0.1 at a port of its own choosing
-and ends TLS with the relay's certificate. A connection for the relay's
-name is spliced to it, ClientHello and all, so TLS is ended there and
-nowhere else.
+The control server listens on 127.0.0.1 at a port of its own choosing,
+ends TLS with the relay's certificate, and asks each connection for a
+node's certificate. A connection for the relay's name is spliced to it,
+ClientHello and all, so TLS is ended there and nowhere else.
 
     relay = Relay(Config.from_environment())
     await relay.start()
@@ -29,15 +30,10 @@ from typing import Awaitable, Callable, Mapping, Optional
 
 from relay.control import Control
 from relay.sni import MAX_HELLO, HelloError, read_hello
-from relay.store import Store
 from relay.streams import address, close, splice
 
 log = logging.getLogger("relay")
 
-#: An exact name an install may register: a node's TLS name.
-EXACT = re.compile(r"^[a-z0-9-]{1,63}\.(?:id|registrar|api|runtime|sandbox|edge)\.decentai$")
-#: The label before the relay's domain: <name> or <name>-<word>.
-LABEL = re.compile(r"^(?P<name>[a-z0-9]{1,63})(?:-[a-z0-9-]+)?$")
 _HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
 _TARGET = re.compile(r"^/[!-~]{0,2047}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
@@ -52,15 +48,14 @@ class Config:
     domain: str
     cert: str
     key: str
-    registration: str = "open"
-    keys: str = ""
-    data: str = "/data"
+    #: The directory of the deployments' roots files, one `<name>.pem` for each (deployments.py).
+    deployments: str = "/deployments"
     public_port: int = 443
     http_port: int = 80
     #: The address the public ports listen on; '' for every address.
     listen: str = ""
     #: Where the relay's own ACME challenges are served from on :80.
-    acme: str = ""
+    acme: str = "/data/acme"
 
     @classmethod
     def from_environment(cls, environ: Optional[Mapping[str, str]] = None) -> "Config":
@@ -79,18 +74,15 @@ class Config:
         domain = (env.get("RELAY_DOMAIN") or "").strip().lower().rstrip(".")
         if not domain or not _HOST.match(domain):
             raise ConfigError("RELAY_DOMAIN names the relay, such as relay.example.net")
-        data = env.get("RELAY_DATA") or "/data"
         config = cls(
             domain=domain,
             cert=env.get("RELAY_CERT") or "",
             key=env.get("RELAY_KEY") or "",
-            registration=(env.get("RELAY_REGISTRATION") or "open").strip().lower(),
-            keys=env.get("RELAY_KEYS") or "",
-            data=data,
+            deployments=env.get("RELAY_DEPLOYMENTS") or "/deployments",
             public_port=port("RELAY_PUBLIC_PORT", 443),
             http_port=port("RELAY_HTTP_PORT", 80),
             listen=env.get("RELAY_LISTEN") or "",
-            acme=env.get("RELAY_ACME") or str(Path(data) / "acme"),
+            acme=env.get("RELAY_ACME") or "/data/acme",
         )
         config.check()
         return config
@@ -100,10 +92,9 @@ class Config:
             if not path or not Path(path).is_file():
                 raise ConfigError(f"{name} names the PEM file of the relay's own "
                                   f"certificate or key; {path or 'none'} was not found")
-        if self.registration not in ("open", "key"):
-            raise ConfigError("RELAY_REGISTRATION is open or key")
-        if self.registration == "key" and not (self.keys and Path(self.keys).is_file()):
-            raise ConfigError("RELAY_REGISTRATION=key needs RELAY_KEYS, a file of keys, one per line")
+        if not Path(self.deployments).is_dir():
+            raise ConfigError(f"RELAY_DEPLOYMENTS names the directory of the deployments' roots files, one "
+                              f"<name>.pem for each; {self.deployments} was not found")
 
 
 # -- the relay ------------------------------------------------------------
@@ -114,9 +105,8 @@ class Relay:
     HTTP_SECONDS = 10.0
     HTTP_HEAD = 8 * 1024
 
-    def __init__(self, config: Config, store: Optional[Store] = None):
+    def __init__(self, config: Config):
         self.config = config
-        self.store = store or Store(Path(config.data) / "relay.db")
         self.control = Control(self)
         self.servers: list[asyncio.base_events.Server] = []
         self.tasks: set[asyncio.Task] = set()
@@ -143,8 +133,9 @@ class Relay:
             self._tracked(self.http), listen, self.config.http_port, limit=self.HTTP_HEAD)
         self.servers.append(http)
         self.http_port = http.sockets[0].getsockname()[1]
-        log.info("relay %s: TLS on :%d, http on :%d, registration %s",
-                 self.config.domain, self.public_port, self.http_port, self.config.registration)
+        served = sorted(self.control.deployments.names)
+        log.info("relay %s: TLS on :%d, http on :%d, %d deployments served%s", self.config.domain,
+                 self.public_port, self.http_port, len(served), f": {', '.join(served)}" if served else "")
 
     async def close(self) -> None:
         for server in self.servers:
@@ -154,7 +145,6 @@ class Relay:
             task.cancel()
         if self.tasks:
             await asyncio.wait(list(self.tasks), timeout=5)
-        self.store.close()
 
     def _tracked(self, handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]):
         """The handler, as a task the relay can end, which never lets an
@@ -176,18 +166,6 @@ class Relay:
         return run
 
     # -- :443 -----------------------------------------------------------
-    def route(self, host: str) -> str:
-        """The install a server name goes to, or '' when none. The relay's
-        own name is not routed here."""
-        suffix = "." + self.config.domain
-        if host.endswith(suffix):
-            label = host[:-len(suffix)]
-            found = LABEL.match(label) if len(label) <= 63 else None
-            return found.group("name") if found else ""
-        if EXACT.match(host):
-            return self.store.owner(host)
-        return ""
-
     async def public(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = address(writer)
         try:
@@ -206,11 +184,7 @@ class Relay:
         if host == self.config.domain:
             await self._to_control(raw, reader, writer, peer)
             return
-        name = self.route(host)
-        if not name:
-            log.info("refused %s: %s is not a name of this relay", peer, host)
-            return
-        await self.control.open_stream(name, host, raw, reader, writer, peer)
+        await self.control.open_stream(host, raw, reader, writer, peer)
 
     async def _to_control(self, raw: bytes, reader: asyncio.StreamReader,
                           writer: asyncio.StreamWriter, peer: str) -> None:
