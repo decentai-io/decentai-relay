@@ -4,6 +4,7 @@
     server.py       the public ports: :443 passed on by its SNI, :80 sent to https
     deployments.py  the deployments it serves, by their roots, and the node a certificate proves
     control.py      the control protocol: salam, ping, and the joins that carry streams
+    machines.py     a relay of several machines: the list of them, each name's homes, the peer port
     __main__.py     the command line: python -m relay, configured from the environment
 
 It keeps nothing: what it serves is its deployments directory, and who is connected is in its memory alone.

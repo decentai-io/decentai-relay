@@ -6,6 +6,9 @@
            name to that node's tunnel; anything else closed
     :80    a redirect to https for the same host, and the relay's own
            ACME challenge files, so that its certificate renews by webroot
+    :8443  at a relay of several machines, the peer port: the visitors
+           that another machine passes to this one, each after a PROXY
+           header, routed to this machine's own tunnels alone (machines.py)
 
 The control server listens on 127.0.0.1 at a port of its own choosing,
 ends TLS with the relay's certificate, and asks each connection for a
@@ -29,6 +32,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Mapping, Optional
 
 from relay.control import Control
+from relay.machines import Machines, entry, read_proxy_header
 from relay.sni import MAX_HELLO, HelloError, read_hello
 from relay.streams import address, close, splice
 
@@ -56,6 +60,12 @@ class Config:
     listen: str = ""
     #: Where the relay's own ACME challenges are served from on :80.
     acme: str = "/data/acme"
+    #: Every machine of the relay, as RELAY_MACHINES gives them; '' for a relay of one machine.
+    machines: str = ""
+    #: This machine's own entry among them.
+    machine: str = ""
+    #: The port the machines pass visitors to each other on.
+    peer_port: int = 8443
 
     @classmethod
     def from_environment(cls, environ: Optional[Mapping[str, str]] = None) -> "Config":
@@ -83,6 +93,9 @@ class Config:
             http_port=port("RELAY_HTTP_PORT", 80),
             listen=env.get("RELAY_LISTEN") or "",
             acme=env.get("RELAY_ACME") or "/data/acme",
+            machines=(env.get("RELAY_MACHINES") or "").strip(),
+            machine=(env.get("RELAY_MACHINE") or "").strip(),
+            peer_port=port("RELAY_PEER_PORT", 8443),
         )
         config.check()
         return config
@@ -95,6 +108,15 @@ class Config:
         if not Path(self.deployments).is_dir():
             raise ConfigError(f"RELAY_DEPLOYMENTS names the directory of the deployments' roots files, one "
                               f"<name>.pem for each; {self.deployments} was not found")
+        if self.machines and not self.machine:
+            raise ConfigError("RELAY_MACHINE names this machine's own entry in RELAY_MACHINES")
+        if self.machine and not self.machines:
+            raise ConfigError("RELAY_MACHINE is set, but not RELAY_MACHINES, the relay's machines")
+        if self.machine:
+            try:
+                entry(self.machine, 443)
+            except ValueError:
+                raise ConfigError(f"RELAY_MACHINE is a machine's address, host:port: {self.machine!r}") from None
 
 
 # -- the relay ------------------------------------------------------------
@@ -104,9 +126,13 @@ class Relay:
     MAX_HELLO = MAX_HELLO
     HTTP_SECONDS = 10.0
     HTTP_HEAD = 8 * 1024
+    #: How often the list of machines is read again.
+    MACHINES_SECONDS = 10.0
 
     def __init__(self, config: Config):
         self.config = config
+        #: The relay's machines, or None for a relay of one machine.
+        self.machines: Optional[Machines] = Machines(config.machines, config.machine) if config.machines else None
         self.control = Control(self)
         self.servers: list[asyncio.base_events.Server] = []
         self.tasks: set[asyncio.Task] = set()
@@ -116,6 +142,7 @@ class Relay:
         self.control_port = 0
         self.public_port = 0
         self.http_port = 0
+        self.peer_port = 0
 
     async def start(self) -> None:
         listen = self.config.listen or None
@@ -133,9 +160,34 @@ class Relay:
             self._tracked(self.http), listen, self.config.http_port, limit=self.HTTP_HEAD)
         self.servers.append(http)
         self.http_port = http.sockets[0].getsockname()[1]
+        if self.machines is not None:
+            await self.machines.read()
+            peers = await asyncio.start_server(self._tracked(self.peer), listen, self.config.peer_port)
+            self.servers.append(peers)
+            self.peer_port = peers.sockets[0].getsockname()[1]
+            self._keep(self._read_machines())
+            log.info("relay %s: machine %s of %d, peers on :%d", self.config.domain, self.machines.own,
+                     len(self.machines.list), self.peer_port)
         served = sorted(self.control.deployments.names)
         log.info("relay %s: TLS on :%d, http on :%d, %d deployments served%s", self.config.domain,
                  self.public_port, self.http_port, len(served), f": {', '.join(served)}" if served else "")
+
+    def _keep(self, work: Awaitable[None]) -> None:
+        """Runs work for as long as the relay runs, as a task that close() ends."""
+        task = asyncio.ensure_future(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _read_machines(self) -> None:
+        """Reads the list of machines again every MACHINES_SECONDS, and tells the tunnels when it changed."""
+        while True:
+            await asyncio.sleep(self.MACHINES_SECONDS)
+            try:
+                if await self.machines.read():
+                    log.info("the relay's machines are now %s", ", ".join(self.machines.list) or "none")
+                    await self.control.machines_changed()
+            except Exception:  # noqa: BLE001 - a bad reading never ends the reading
+                log.exception("the relay's machines could not be read")
 
     async def close(self) -> None:
         for server in self.servers:
@@ -185,6 +237,24 @@ class Relay:
             await self._to_control(raw, reader, writer, peer)
             return
         await self.control.open_stream(host, raw, reader, writer, peer)
+
+    # -- the peer port -------------------------------------------------
+    async def peer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """A visitor that another machine passed to this one: its address in a PROXY header, then its ClientHello.
+        It goes to a tunnel that this machine holds, or nowhere."""
+        machine = address(writer)
+        try:
+            peer = await asyncio.wait_for(read_proxy_header(reader), self.HELLO_SECONDS)
+            raw, host = await asyncio.wait_for(read_hello(reader, self.MAX_HELLO), self.HELLO_SECONDS)
+        except (HelloError, ValueError) as why:
+            log.info("refused on the peer port from %s: %s", machine, why)
+            return
+        except (TimeoutError, EOFError, OSError):
+            return
+        if not host or host == self.config.domain:
+            log.info("refused %s, passed by %s: the ClientHello names no tunnel", peer, machine)
+            return
+        await self.control.open_stream(host, raw, reader, writer, peer, passed=True)
 
     async def _to_control(self, raw: bytes, reader: asyncio.StreamReader,
                           writer: asyncio.StreamWriter, peer: str) -> None:

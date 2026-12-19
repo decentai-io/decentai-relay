@@ -4,9 +4,12 @@ Every control connection shows a node's certificate, as the node shows it to the
 and the relay checks it against the roots of the deployments it serves (deployments.py). No connection without
 one gets as far as its first line.
 
-    {"op": "salam", "v": 2, "names": ["<kind>-<id>.<kind>.decentai"]}
+    {"op": "salam", "v": 2, "names": ["<kind>-<id>.<kind>.decentai"], "follows_homes": true}
         -> {"op": "ready"}, the connection kept as the node's tunnel; an edge's ready also says its
            "address", <deployment>.<the relay's domain>
+        At a relay of several machines (machines.py), a machine that isn't one of the node's homes answers
+        {"op": "homes", "homes": [...]} and closes; a home's ready says "homes" too; and a tunnel whose homes
+        change is told them again, or closed when this machine is no longer one
     relay -> {"op": "open", "stream": "<id>", "host": "<sni>"} for each public connection
     {"op": "join", "v": 2, "stream": "<id>"} on a new connection, by the node that the stream was opened to,
         after which both sides are raw bytes: the relay writes the ClientHello, then splices
@@ -30,8 +33,9 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
-from relay.deployments import Deployments, Node, Refused
-from relay.streams import close, splice
+from relay.deployments import NODE, Deployments, Node, Refused
+from relay.machines import proxy_header, split
+from relay.streams import CHUNK, close, splice
 
 if TYPE_CHECKING:
     from relay.server import Relay
@@ -47,6 +51,10 @@ class Tunnel:
     node: Node
     writer: asyncio.StreamWriter
     peer: str
+    #: The name it is routed by, which its homes are worked out from: its node's name, or an edge's address.
+    key: str = ""
+    #: Its homes, as the node was last told them, at a relay of several machines.
+    homes: list[str] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def send(self, message: dict[str, Any], seconds: float) -> None:
@@ -213,12 +221,32 @@ class Control:
         """The deployment's public address at this relay: an edge's tunnel takes what comes for it."""
         return f"{node.deployment}.{self.relay.config.domain}"
 
+    def key_of(self, node: Node) -> str:
+        """The name that a node's tunnel is routed by: an edge's is its deployment's address, which its deployment's
+        edges share, and any other node's is its own name."""
+        return self.address_of(node) if node.kind == "edge" else node.name
+
     async def salam(self, node: Node, message: dict[str, Any], reader: asyncio.StreamReader,
                     writer: asyncio.StreamWriter, peer: str) -> None:
         if message.get("names") != [node.name]:
             await self._refuse(writer, peer, f"a node's tunnel carries its own name alone: {node.name}", node.name)
             return
-        tunnel = Tunnel(node, writer, peer)
+        key, homes, machines = self.key_of(node), [], self.relay.machines
+        if machines is not None:
+            if message.get("follows_homes") is not True:
+                await self._refuse(writer, peer, "this relay runs on several machines, and a node holds its tunnels "
+                                   "at its homes: this one doesn't say that it follows them", node.name)
+                return
+            homes = machines.homes(key)
+            if machines.own not in homes:
+                log.info("%s at %s: told its homes, %s", node.name, peer, ", ".join(homes))
+                writer.write(encode({"op": "homes", "homes": homes}))
+                try:
+                    await asyncio.wait_for(writer.drain(), self.SEND_SECONDS)
+                except (TimeoutError, OSError):
+                    pass
+                return
+        tunnel = Tunnel(node, writer, peer, key, homes)
         before = self.tunnels.get(node.name)
         self.tunnels[node.name] = tunnel
         if node.kind == "edge":
@@ -233,6 +261,8 @@ class Control:
             ready: dict[str, Any] = {"op": "ready"}
             if node.kind == "edge":
                 ready["address"] = self.address_of(node)
+            if machines is not None:
+                ready["homes"] = homes
             await tunnel.send(ready, self.SEND_SECONDS)
             while True:
                 left = node.ends - time.time()
@@ -271,6 +301,23 @@ class Control:
                     self.edges.pop(node.deployment, None)
             log.info("tunnel %s: disconnected (%s)", node.name, why)
 
+    async def machines_changed(self) -> None:
+        """The relay's list of machines changed: each tunnel whose homes changed is told what they are now, and those
+        that this machine is no longer home to are closed, once told."""
+        machines = self.relay.machines
+        for tunnel in list(self.tunnels.values()):
+            homes = machines.homes(tunnel.key)
+            if homes == tunnel.homes:
+                continue
+            tunnel.homes = homes
+            try:
+                await tunnel.send({"op": "homes", "homes": homes}, self.SEND_SECONDS)
+            except (TimeoutError, OSError):
+                pass
+            if machines.own not in homes:
+                log.info("tunnel %s: closed, this machine is no longer one of its homes", tunnel.node.name)
+                close(tunnel.writer)
+
     async def _ping(self, tunnel: Tunnel) -> None:
         try:
             while True:
@@ -290,10 +337,16 @@ class Control:
         return self.tunnels.get(host)
 
     async def open_stream(self, host: str, raw: bytes, reader: asyncio.StreamReader,
-                          writer: asyncio.StreamWriter, peer: str) -> None:
+                          writer: asyncio.StreamWriter, peer: str, passed: bool = False) -> None:
         """Asks the tunnel that the server name goes to to join a public connection, and splices the two when it
-        does: the ClientHello first, as it was read."""
+        does: the ClientHello first, as it was read.
+
+        At a relay of several machines, a connection for a name that no tunnel here holds is passed to one of its
+        homes, unless it was `passed` here by another machine already: none is passed twice."""
         tunnel = self.tunnel_for(host)
+        if tunnel is None and self.relay.machines is not None and not passed and self.routable(host):
+            await self.pass_on(host, raw, reader, writer, peer)
+            return
         if tunnel is None:
             log.info("refused %s: no tunnel is connected for %s", peer, host)
             return
@@ -330,6 +383,47 @@ class Control:
                 waiting.finished.set_result(None)
             if not waiting.joined.done():
                 waiting.joined.cancel()
+
+    def routable(self, host: str) -> bool:
+        """Whether a server name could have a tunnel: a node's own name, or the address of a deployment this relay
+        serves. No other is passed to another machine."""
+        suffix = "." + self.relay.config.domain
+        if host.endswith(suffix):
+            return host[:-len(suffix)] in self.deployments.names
+        return NODE.match(host) is not None
+
+    async def pass_on(self, host: str, raw: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                      peer: str) -> None:
+        """Passes a visitor to one of the homes of the name it asks for, but this machine, the highest score first,
+        on the peer port: a PROXY header with the visitor's address, then its ClientHello as it was read. A home
+        that closes before a byte came back from it holds no tunnel either: the next is tried."""
+        machines = self.relay.machines
+        header = proxy_header(writer.get_extra_info("peername"))
+        for home in (each for each in machines.homes(host) if each != machines.own):
+            try:
+                home_reader, home_writer = await asyncio.wait_for(
+                    asyncio.open_connection(split(home)[0], self.relay.config.peer_port), self.SEND_SECONDS)
+            except (TimeoutError, OSError) as why:
+                log.info("%s couldn't be reached on the peer port: %s", home, why or type(why).__name__)
+                continue
+            try:
+                home_writer.write(header + raw)
+                await home_writer.drain()
+                first = await asyncio.wait_for(home_reader.read(CHUNK), self.JOIN_SECONDS + self.SEND_SECONDS)
+            except (TimeoutError, OSError):
+                first = b""
+            if not first:
+                close(home_writer)
+                continue
+            try:
+                writer.write(first)
+                await writer.drain()
+            except OSError:
+                close(home_writer)
+                return
+            await splice(reader, writer, home_reader, home_writer)
+            return
+        log.info("refused %s: no tunnel is connected for %s, here or at its homes", peer, host)
 
     async def join(self, node: Node, message: dict[str, Any], reader: asyncio.StreamReader,
                    writer: asyncio.StreamWriter, peer: str) -> None:

@@ -133,6 +133,51 @@ Docker allows by default. With `--network host`, or an engine that does not allo
   **relay**, with the relay's name. Each edge holds its own tunnel, and gets its own certificate for the
   deployment's address, through the relay. The way in then shows the address, `acme.relay.example.net`.
 
+## 5. Several machines
+
+One machine serves many thousands of nodes. For more, or so that the relay goes on when a machine is lost,
+run it on several machines behind the same domain, all alike, by hand or in a scaling group. Each node then
+holds a tunnel at two of them, its *homes*, which are worked out from its name; a visitor that arrives at any
+machine is passed to a home over the machines' own network
+([the protocol, section 8](protocol.md#8-a-relay-of-several-machines)).
+
+```
+                     relay.example.net, *.relay.example.net
+                                     │
+                       a network load balancer, TCP 443
+              ┌──────────────┬───────┴──────┬────────────────┐
+          machine 1      machine 2      machine 3   …    machine 1000
+              ▲              ▲     └── the peer port, between machines ──┘
+              └──────┬───────┘
+     a node's two tunnels, straight to its two homes, at their own addresses
+```
+
+Each machine needs:
+
+- **The same certificate and key** for the relay's domain, and the same deployments directory. Get the
+  certificate once, by DNS-01, and give it to every machine, from a secret store for example: HTTP-01
+  would reach whichever machine the load balancer chose.
+- **An address of its own that nodes reach**, on port 443: a public address. Nodes connect to their
+  homes there, directly.
+- **The list of machines**, `RELAY_MACHINES`: their addresses, comma-separated, or a DNS name whose
+  addresses they are. A scaling group keeps such a name up to date: on AWS, with Cloud Map, or a
+  lifecycle hook that writes a Route 53 record; in Kubernetes, a headless Service. Every machine reads the
+  same list, and finds its own entry in it by `RELAY_MACHINE`. A name that resolves to the machines'
+  private addresses inside their network keeps the traffic between them there.
+- **The peer port**, `RELAY_PEER_PORT` (8443), open to the relay's other machines and to nothing else.
+
+In front of them, the relay's domain and its wildcard point at a network load balancer that passes TCP on
+unchanged (on AWS, an NLB with a TCP listener on 443; on Azure, a Load Balancer; on GCP, a passthrough
+Network Load Balancer), or at every machine's address. A load balancer that ends TLS can't be used. Its
+health check is a TCP connection to 443.
+
+- **A machine that is lost loses nothing.** Each node it was home to still has its tunnel at its other
+  home. Once the list drops the machine, that home tells the node its new homes, and the node opens a
+  tunnel at the new one. Connections that went through the lost machine end, and are made again.
+- **A machine that is added** becomes home to some nodes, which are told, and move to it.
+- **Nodes must follow their homes.** A relay of several machines refuses a node that doesn't, such as one
+  of engine 2.0.0, which can use a relay of one machine only.
+
 ## Settings
 
 | Setting | |
@@ -144,6 +189,9 @@ Docker allows by default. With `--network host`, or an engine that does not allo
 | `RELAY_LISTEN` | the address both listen on; every address when unset |
 | `RELAY_ACME` | certbot's webroot, served for the relay's own name; `/data/acme` |
 | `RELAY_LOG` | the log's level; `INFO` |
+| `RELAY_MACHINES` | every machine of the relay: their addresses as `host:port`, comma-separated, or a DNS name whose addresses they are, each at port 443, read again every 10 seconds. Unset: the relay is one machine. |
+| `RELAY_MACHINE` | this machine's own entry in `RELAY_MACHINES` |
+| `RELAY_PEER_PORT` | the port the machines pass visitors to each other on; `8443` |
 
 ## Keeping it
 
@@ -152,7 +200,8 @@ disconnection with its node and deployment, and each refusal (a certificate of n
 name that isn't its own, a limit reached). It never shows a byte of anyone's traffic.
 
 **Its state.** There is none to back up. What it serves is its deployments directory; who is connected
-is in its memory alone, and every node opens its tunnel again by itself after a restart.
+is in its memory alone, and every node opens its tunnel again by itself after a restart. Several machines
+share their list, and nothing else.
 
 **Updating.** Run a newer image with the same directories (`setup.sh --image …`, or `docker pull` and
 recreate the container). Tunnels reconnect by themselves within a minute.

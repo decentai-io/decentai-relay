@@ -301,11 +301,11 @@ class Home:
         self.server.close()
 
 
-async def visit(port: int, sni: str, pki: PKI, line: bytes = b"hello\n") -> tuple[bytes, bytes]:
-    """A visitor: connects to the relay naming ``sni``, checks the certificate it is shown, and returns (the
-    answer, that certificate's DER)."""
+async def visit(port: int, sni: str, pki: PKI, line: bytes = b"hello\n", host: str = "127.0.0.1") -> tuple[bytes, bytes]:
+    """A visitor: connects to the relay at ``host`` naming ``sni``, checks the certificate it is shown, and returns
+    (the answer, that certificate's DER)."""
     reader, writer = await asyncio.wait_for(asyncio.open_connection(
-        "127.0.0.1", port, ssl=pki.client(), server_hostname=sni), 5)
+        host, port, ssl=pki.client(), server_hostname=sni), 5)
     try:
         der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
         writer.write(line)

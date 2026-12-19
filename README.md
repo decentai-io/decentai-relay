@@ -11,6 +11,9 @@ people, at the deployment's own address on the relay.
   certificates, is in its deployments directory. A node proves it belongs with its own certificate, as
   it does to the other nodes of its deployment. There is nothing to register and no key to hand out.
 - **No port forwarding.** The node keeps one outgoing connection to the relay.
+- **One machine, or a thousand.** A relay may run on several machines behind one domain and a network
+  load balancer: each node is at home on two of them, worked out from its name, and the machines share
+  nothing but their list ([docs/running.md](docs/running.md#5-several-machines)).
 - **Small.** Python's standard library and nothing else; one container, and nothing kept on disk but
   its certificate and the roots files.
 - **Yours to run.** DecentAI runs no relay of its own. Run one for yourself, your family, your company

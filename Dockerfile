@@ -19,6 +19,7 @@ COPY relay ./relay
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-EXPOSE 443 80
+# 8443: the peer port, used only at a relay of several machines, and open to its machines alone
+EXPOSE 443 80 8443
 USER relay
 ENTRYPOINT ["python3", "-m", "relay"]

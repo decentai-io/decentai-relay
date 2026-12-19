@@ -8,6 +8,10 @@
     RELAY_HTTP_PORT      80
     RELAY_LISTEN         the address both listen on; every address when unset
     RELAY_ACME           where certbot's webroot challenges are served from; /data/acme
+    RELAY_MACHINES       every machine of a relay of several machines: host:port, comma-separated, or a DNS
+                         name whose addresses they are, each at port 443; unset for one machine
+    RELAY_MACHINE        this machine's own entry in RELAY_MACHINES
+    RELAY_PEER_PORT      the port the machines pass visitors to each other on; 8443
     RELAY_LOG            the log's level; INFO
 """
 

@@ -18,7 +18,8 @@ the node's side is the DecentAI engine's `common/nodes/relay_protocol.py`.
 ## 1. Roles and names
 
 - **Relay.** A server with a public address and a DNS name of its own, the *relay domain*, such as
-  `relay.example.net`. It holds a publicly trusted certificate for the relay domain only.
+  `relay.example.net`. It holds a publicly trusted certificate for the relay domain only. It may run on
+  several *machines*, all alike, behind the one relay domain (section 8).
 - **Deployment.** One DecentAI deployment, served by the relay under a *deployment name* that the relay's
   operator chose: one DNS label, `[a-z0-9]` with inner `-`, at most 63 characters. The relay knows a
   deployment only by its *roots file*: the two root certificates of the deployment's private PKI, the
@@ -55,7 +56,9 @@ The relay accepts TCP on port 443 (configurable). For each connection it:
    10 seconds and in at most 16 KiB; otherwise it closes the connection;
 2. extracts the `server_name` extension's host name and lower-cases it;
 3. routes by section 1, and forwards the ClientHello bytes, unchanged, followed by everything else the
-   visitor sends, to the destination; and the destination's bytes back to the visitor.
+   visitor sends, to the destination; and the destination's bytes back to the visitor. At a relay of
+   several machines, a machine that holds no tunnel for the host passes the connection to one that does
+   (section 8.4).
 
 The relay MUST NOT terminate TLS for any host but the relay domain. It cannot read, alter or inject
 application data without being detected by the TLS session between the visitor and the node.
@@ -105,16 +108,19 @@ A control connection carries exactly one of: a tunnel (4.1) or a join (4.2).
 ### 4.1 The tunnel: salam
 
 ```
-node  → {"op": "salam", "v": 2, "names": ["<node name>"]}
+node  → {"op": "salam", "v": 2, "names": ["<node name>"], "follows_homes": true}
 relay → {"op": "ready"}                                         for any node but an edge
 relay → {"op": "ready", "address": "<deployment name>.<relay domain>"}     for an edge
+relay → {"op": "homes", "homes": ["<machine>", "<machine>"]}     at a machine that isn't the node's home
 ```
 
-`names` MUST be exactly the node's own name, the one its certificate proves. On success the connection
-becomes the node's *tunnel* and stays open. If the node already has a tunnel, the new one replaces it and
-the old one is closed: a node that renewed its certificate opens a new tunnel with it, and the old one
-goes. Each edge of a deployment holds its own tunnel; a visitor to the deployment's address goes to one
-of them.
+`names` MUST be exactly the node's own name, the one its certificate proves. `follows_homes` says that the
+node holds its tunnels where the relay tells it to, as section 8 says; a node SHOULD send it. A relay of
+several machines adds `homes` to `ready`, and may answer `homes` instead (section 8.3); a relay of one
+machine sends neither. On success the connection becomes the node's *tunnel* and stays open. If the node
+already has a tunnel at that machine, the new one replaces it and the old one is closed: a node that
+renewed its certificate opens a new tunnel with it, and the old one goes. Each edge of a deployment holds
+its own tunnel; a visitor to the deployment's address goes to one of them.
 
 On the tunnel:
 
@@ -132,8 +138,8 @@ one minute.
 
 ### 4.2 Join
 
-When the node receives `open`, it opens a **new** control connection, with the same certificate, and
-sends:
+When the node receives `open`, it opens a **new** control connection to the same machine as the tunnel
+that received it, with the same certificate, and sends:
 
 ```
 node → {"op": "join", "v": 2, "stream": "<stream id>"}
@@ -150,8 +156,8 @@ refused.
 
 ## 5. Limits
 
-The reference relay applies these per node, to keep one node from exhausting the relay; other relays MAY
-choose others.
+The reference relay applies these per node, at each machine, to keep one node from exhausting the relay;
+other relays MAY choose others.
 
 | | |
 |---|---|
@@ -202,6 +208,87 @@ its own Let's Encrypt rate-limit bucket.
 ## 7. Versioning
 
 This is version 2. Version 1 authenticated installs by a name and a secret given at registration; it is
-withdrawn, and a version 2 relay MUST refuse its messages. A relay MUST refuse a first message whose `v` it
-does not speak. Fields and operations may be added in a later version only in ways a version 2 peer
-ignores safely; anything else increments `v`.
+withdrawn, and a version 2 relay MUST refuse its messages. Relays of several machines (section 8) were
+added within version 2: a relay of one machine never sends `homes`, and a node that doesn't send
+`follows_homes` is never sent it, since a relay of several machines refuses that node. A relay MUST refuse
+a first message whose `v` it does not speak. Fields and operations may be added in a later version only in
+ways a version 2 peer ignores safely; anything else increments `v`.
+
+## 8. A relay of several machines
+
+A relay MAY run on several machines behind its one relay domain: to serve more nodes than one machine can,
+and to go on when one is lost. Each machine holds the tunnels of the nodes it is *home* to, and passes any
+other visitor to a home. No machine keeps anything that another needs: what they share is the list of
+machines, and nothing else.
+
+### 8.1 The machines
+
+- **Every machine serves the same relay domain**, with the same certificate, and the same deployments.
+- **Every machine has an address of its own**, `<host>:<port>`, at which nodes reach it directly, with TLS
+  for the relay domain, as at the relay domain itself.
+- **The relay domain resolves to the machines**, or to a load balancer that passes each TCP connection on to
+  one of them unchanged. One that ends TLS can't be used.
+- **Every machine knows the list of machines**: each machine's address, its own among them. The list may
+  change at any time, and each machine reads it again at least every 10 seconds.
+
+### 8.2 Homes
+
+A connection's *key* is the name it is routed by: a node name, or a deployment's address. The key of a
+node's tunnel is its node name; of an edge's, its deployment's address, so a deployment's edges share their
+homes. A key's *homes* are the two machines of the list with the highest score:
+
+```
+score(key, machine) = SHA-256(key || "\n" || machine)      a 256-bit unsigned big-endian number
+```
+
+where `key` and `machine`, the machine's address as the list writes it, are lower-case UTF-8. With one
+machine, it is home to every key. Every machine works out the same homes from the same list, and a change to
+the list changes the homes of the keys that the machines added or removed are home to, and of no other.
+
+### 8.3 Tunnels
+
+1. **A node says it follows its homes**, with `"follows_homes": true` in its `salam`. A relay of several
+   machines MUST refuse a `salam` without it.
+2. **A machine that isn't one of the key's homes** answers `{"op": "homes", "homes": [...]}`, each home's
+   address, and closes the connection. **One that is** answers `ready`, with `homes` in it too.
+3. **The node holds one tunnel at each of its homes**, connecting to each one's address, and none
+   elsewhere. It names the relay domain in SNI there, and verifies the machine's certificate for the relay
+   domain, as at the relay domain itself.
+4. **When the list changes**, a machine sends `{"op": "homes", "homes": [...]}` on each tunnel it holds whose
+   key's homes changed, and closes those whose key it is no longer home to. The node opens a tunnel at each
+   home it lacks, and closes any other.
+5. **A node that has held no tunnel for a minute** asks again at the relay domain, which any machine
+   answers.
+
+### 8.4 Visitors
+
+A visitor's connection may arrive at any machine.
+
+1. **A machine that holds a tunnel for the connection's key** routes it as section 2.1 says.
+2. **Any other passes it to one of the key's homes but itself**, the highest score first, on the *peer
+   port*: a PROXY protocol version 2 header with the visitor's address, then the visitor's bytes from its
+   ClientHello on. A name that no tunnel could carry, neither a node name nor the address of a deployment
+   the relay serves, is closed, and never passed.
+3. **A machine routes a connection from the peer port to its own tunnels alone**, and never passes it on
+   again. With no tunnel for its key, it closes it, and the machine that passed it tries the next home,
+   as long as no byte came back.
+
+A join goes to the machine whose tunnel received the `open`, at that machine's own address, and so is never
+passed.
+
+### 8.5 When a machine is lost
+
+Its tunnels and the connections through it end. Each node it was home to still has its tunnel at its other
+home; once the list no longer names the lost machine, that home sends the node its new homes, and the node
+opens a tunnel at the new one. A visitor whose connection ended connects again. What a node or a visitor
+must not lose is resent at their own level: the relay carries nothing that it would have to resend.
+
+### 8.6 Security considerations
+
+- **The peer port carries only what a visitor could send.** A machine believes nothing that arrives there
+  but the visitor's address in the PROXY header, which it writes in its log. So the peer port MUST be
+  reachable by the relay's machines alone.
+- **Every machine holds the relay domain's private key.** A machine taken is the relay's key taken, as for a
+  relay of one machine.
+- **Nobody chooses a home.** A node name is the hash of the node's public key, and a deployment's address
+  is the relay operator's choice, so no node can place itself beside another to crowd it out.
