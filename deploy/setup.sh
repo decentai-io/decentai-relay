@@ -19,7 +19,7 @@ set -euo pipefail
 DOMAIN=""
 EMAIL=""
 DEPLOYMENTS=()
-IMAGE="ghcr.io/decentai-io/relay:2.0.0"
+IMAGE="ghcr.io/decentai-io/relay:2.1.0"
 BUILD="no"
 HOME_DIR="/srv/relay"
 NAME="decentai-relay"

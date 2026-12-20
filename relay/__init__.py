@@ -12,4 +12,4 @@ It keeps nothing: what it serves is its deployments directory, and who is connec
 docs/running.md describes running it.
 """
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
