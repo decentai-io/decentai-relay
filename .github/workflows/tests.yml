@@ -18,11 +18,12 @@ jobs:
           python-version: "3.14"
       - name: The relay, end to end
         run: |
-          pip install --quiet pytest cryptography
+          pip install --quiet pytest cryptography==46.0.3
           python -m pytest tests -q
       - name: The setup script
         run: shellcheck deploy/setup.sh
-      - name: The image builds and starts
+      - name: The image builds, starts, and makes an issuer
         run: |
           docker build -t decentai-relay:test .
           docker run --rm --entrypoint python3 decentai-relay:test -c "import relay.server; print(relay.VERSION)"
+          docker run --rm -w /tmp decentai-relay:test issuer --domain relay.example.net

@@ -1,13 +1,13 @@
 # A DecentAI relay with Docker Compose (docs/running.md). setup.sh does the same with `docker run`,
-# and gets the certificate too; with this file, put the relay's certificate and key in ./certs first,
-# and each deployment's roots file in ./deployments as <name>.pem.
+# and gets the certificate and makes the issuer too; with this file, put the relay's certificate and key
+# in ./certs first, and the issuer's certificate, issuer.pem, in ./issuers.
 #
 #   RELAY_DOMAIN=relay.example.net docker compose up -d
 name: decentai-relay
 
 services:
   relay:
-    image: ${RELAY_IMAGE:-ghcr.io/decentai-io/relay:2.1.0}
+    image: ${RELAY_IMAGE:-ghcr.io/decentai-io/relay:3.0.0}
     restart: unless-stopped
     ports:
       - "443:443"
@@ -19,8 +19,8 @@ services:
     volumes:
       # relay.pem and relay.key: readable by the relay's user, 10001.
       - ./certs:/certs:ro
-      # The deployments it serves: each one's roots file, <name>.pem. Added or taken away without a restart.
-      - ./deployments:/deployments:ro
+      # The issuers it trusts, whose passes let DecentAIs in. Added or taken away without a restart.
+      - ./issuers:/issuers:ro
       # Its ACME challenges, where certbot renews its certificate by webroot.
       - ./data:/data
     read_only: true

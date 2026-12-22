@@ -1,20 +1,21 @@
-"""The control protocol, version 2: newline-delimited JSON over TLS 1.3 to the relay's own name.
+"""The control protocol, version 3: newline-delimited JSON over TLS 1.3 to the relay's own name.
 
-Every control connection shows a node's certificate, as the node shows it to the other nodes of its deployment,
-and the relay checks it against the roots of the deployments it serves (deployments.py). No connection without
-one gets as far as its first line.
+Every control connection shows a node's certificate, as the node shows it to the other nodes of its deployment, and
+then its pass, which one of the relay's issuers signed (issuers.py, passes.py). No connection without them gets as
+far as its first line.
 
-    {"op": "salam", "v": 2, "names": ["<kind>-<id>.<kind>.decentai"], "follows_homes": true}
+    {"op": "salam", "v": 3, "names": ["<kind>-<id>.<kind>.decentai"], "follows_homes": true}
         -> {"op": "ready"}, the connection kept as the node's tunnel; an edge's ready also says its
-           "address", <deployment>.<the relay's domain>
+           "address", <the name its pass gives>.<the relay's domain>. Of two deployments whose passes give the
+           same name, the pass that began later holds it
         At a relay of several machines (machines.py), a machine that isn't one of the node's homes answers
         {"op": "homes", "homes": [...]} and closes; a home's ready says "homes" too; and a tunnel whose homes
         change is told them again, or closed when this machine is no longer one
     relay -> {"op": "open", "stream": "<id>", "host": "<sni>"} for each public connection
-    {"op": "join", "v": 2, "stream": "<id>"} on a new connection, by the node that the stream was opened to,
+    {"op": "join", "v": 3, "stream": "<id>"} on a new connection, by the node that the stream was opened to,
         after which both sides are raw bytes: the relay writes the ClientHello, then splices
     {"op": "ping"} / {"op": "pong"} every 30 s; a tunnel silent for 90 s is dropped, and so is one whose
-        certificate ended
+        certificate or pass ended, or whose issuer the relay no longer trusts
 
 Anything refused is answered {"op": "error", "error": "…"} and closed. The log says who connected, who left and
 what was refused; never a byte of a stream.
@@ -33,7 +34,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
-from relay.deployments import NODE, Deployments, Node, Refused
+from relay.issuers import NODE, Issuers, Node, Refused
+from relay.passes import NAME
 from relay.machines import proxy_header, split
 from relay.streams import CHUNK, close, splice
 
@@ -42,7 +44,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("relay")
 
-VERSION = 2
+VERSION = 3
 
 
 @dataclass
@@ -101,38 +103,38 @@ class Control:
     MAX_OPEN = 256
     MAX_PENDING = 32
     CERT_CHECK_SECONDS = 60.0
-    DEPLOYMENTS_CHECK_SECONDS = 5.0
+    ISSUERS_CHECK_SECONDS = 5.0
 
     def __init__(self, relay: "Relay"):
         self.relay = relay
-        self.deployments = Deployments(relay.config.deployments)
+        self.issuers = Issuers(relay.config.issuers, relay.config.domain)
         #: Each node's tunnel, by its own name.
         self.tunnels: dict[str, Tunnel] = {}
-        #: The edges' tunnels of each deployment, by the edge's name: its public address goes to one of them.
+        #: The edges' tunnels of each deployment, by its name here and then the edge's: its address goes to one.
         self.edges: dict[str, dict[str, Tunnel]] = {}
         self.pending: dict[str, Pending] = {}
         self.counts: dict[str, Counts] = {}
         self._context: Optional[ssl.SSLContext] = None
         self._cert_stamp: tuple = ()
         self._cert_checked = 0.0
-        self._deployments_checked = 0.0
+        self._issuers_checked = 0.0
 
     # -- TLS -------------------------------------------------------------
     def context(self) -> ssl.SSLContext:
         """The control server's TLS: TLS 1.3, the relay's own certificate, and a node's certificate required,
-        leading to the roots of a deployment the relay serves. No session is resumed: each connection proves
-        its node anew."""
+        leading through its pass to one of the relay's issuers. No session is resumed: each connection proves its
+        node anew."""
         if self._context is None:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.minimum_version = ssl.TLSVersion.TLSv1_3
             context.load_cert_chain(self.relay.config.cert, self.relay.config.key)
             context.verify_mode = ssl.CERT_REQUIRED
             context.num_tickets = 0
-            self.deployments.load()
-            self.deployments.believe(context)
+            self.issuers.load()
+            self.issuers.believe(context)
             self._context = context
             self._cert_stamp = self._stamp()
-            self._cert_checked = self._deployments_checked = time.monotonic()
+            self._cert_checked = self._issuers_checked = time.monotonic()
         return self._context
 
     def _stamp(self) -> tuple:
@@ -143,20 +145,20 @@ class Control:
             return self._cert_stamp
 
     def refresh(self) -> None:
-        """Before a control connection: reads the deployments again when their directory changed, at most once in
-        5 seconds, and closes the tunnels of a deployment no longer served; and loads the relay's certificate
+        """Before a control connection: reads the issuers again when their directory changed, at most once in 5
+        seconds, and closes the tunnels whose pass an issuer that is gone signed; and loads the relay's certificate
         again when its files changed, at most once a minute, so that a renewal is taken without a restart."""
         if self._context is None:
             return
         now = time.monotonic()
-        if now - self._deployments_checked >= self.DEPLOYMENTS_CHECK_SECONDS:
-            self._deployments_checked = now
-            if self.deployments.load():
-                self.deployments.believe(self._context)
+        if now - self._issuers_checked >= self.ISSUERS_CHECK_SECONDS:
+            self._issuers_checked = now
+            if self.issuers.load():
+                self.issuers.believe(self._context)
                 for tunnel in list(self.tunnels.values()):
-                    if tunnel.node.deployment not in self.deployments.names:
-                        log.info("tunnel %s: closed, its deployment %s is no longer served",
-                                 tunnel.node.name, tunnel.node.deployment)
+                    if tunnel.node.issuer not in self.issuers.names:
+                        log.info("tunnel %s: closed, the issuer of its pass, %s, is no longer trusted",
+                                 tunnel.node.name, tunnel.node.issuer)
                         close(tunnel.writer)
         if now - self._cert_checked < self.CERT_CHECK_SECONDS:
             return
@@ -183,7 +185,7 @@ class Control:
         local = writer.get_extra_info("peername")
         peer = self.relay.peers.get(local[1], "?") if local else "?"
         try:
-            node = self.deployments.node_of(writer.get_extra_info("ssl_object"))
+            node = self.issuers.node_of(writer.get_extra_info("ssl_object"))
         except Refused as why:
             await self._refuse(writer, peer, str(why))
             return
@@ -246,6 +248,8 @@ class Control:
                 except (TimeoutError, OSError):
                     pass
                 return
+        if node.kind == "edge" and not await self._hold_name(node, writer, peer):
+            return
         tunnel = Tunnel(node, writer, peer, key, homes)
         before = self.tunnels.get(node.name)
         self.tunnels[node.name] = tunnel
@@ -267,13 +271,13 @@ class Control:
             while True:
                 left = node.ends - time.time()
                 if left <= 0:
-                    why = "its certificate ended"
+                    why = f"its {node.ended_by} ended"
                     break
                 try:
                     line = await asyncio.wait_for(reader.readline(), min(self.SILENT_SECONDS, left))
                 except TimeoutError:
                     why = (f"silent for {self.SILENT_SECONDS:.0f} s" if left > self.SILENT_SECONDS
-                           else "its certificate ended")
+                           else f"its {node.ended_by} ended")
                     break
                 except ValueError:
                     why = "a line too long"
@@ -300,6 +304,27 @@ class Control:
                 if not edges:
                     self.edges.pop(node.deployment, None)
             log.info("tunnel %s: disconnected (%s)", node.name, why)
+
+    async def _hold_name(self, node: Node, writer: asyncio.StreamWriter, peer: str) -> bool:
+        """Whether an edge may hold its deployment's name here. A name is one DecentAI's at a time, and a DecentAI is
+        the fingerprint of its roots, which its pass carries. Of two, the pass that began later holds the name, and the
+        other's tunnels are closed; an edge whose pass began earlier is refused while a later one holds it."""
+        held = self.edges.get(node.deployment, {})
+        others = [tunnel for tunnel in held.values() if tunnel.node.roots != node.roots]
+        if not others:
+            return True
+        if max(tunnel.node.pass_began for tunnel in others) >= node.pass_began:
+            await self._refuse(writer, peer, f"the name {node.deployment} is held here by another DecentAI, whose "
+                               "pass began later", node.name)
+            return False
+        for tunnel in others:
+            log.info("tunnel %s: closed, %s is now another DecentAI's, by a pass that began later",
+                     tunnel.node.name, node.deployment)
+            held.pop(tunnel.node.name, None)
+            if self.tunnels.get(tunnel.node.name) is tunnel:
+                del self.tunnels[tunnel.node.name]
+            close(tunnel.writer)
+        return True
 
     async def machines_changed(self) -> None:
         """The relay's list of machines changed: each tunnel whose homes changed is told what they are now, and those
@@ -337,15 +362,15 @@ class Control:
         return self.tunnels.get(host)
 
     async def open_stream(self, host: str, raw: bytes, reader: asyncio.StreamReader,
-                          writer: asyncio.StreamWriter, peer: str, passed: bool = False) -> None:
+                          writer: asyncio.StreamWriter, peer: str, forwarded: bool = False) -> None:
         """Asks the tunnel that the server name goes to to join a public connection, and splices the two when it
         does: the ClientHello first, as it was read.
 
-        At a relay of several machines, a connection for a name that no tunnel here holds is passed to one of its
-        homes, unless it was `passed` here by another machine already: none is passed twice."""
+        At a relay of several machines, a connection for a name that no tunnel here holds is forwarded to one of
+        its homes, unless another machine `forwarded` it here already: none is forwarded twice."""
         tunnel = self.tunnel_for(host)
-        if tunnel is None and self.relay.machines is not None and not passed and self.routable(host):
-            await self.pass_on(host, raw, reader, writer, peer)
+        if tunnel is None and self.relay.machines is not None and not forwarded and self.routable(host):
+            await self.forward(host, raw, reader, writer, peer)
             return
         if tunnel is None:
             log.info("refused %s: no tunnel is connected for %s", peer, host)
@@ -385,16 +410,17 @@ class Control:
                 waiting.joined.cancel()
 
     def routable(self, host: str) -> bool:
-        """Whether a server name could have a tunnel: a node's own name, or the address of a deployment this relay
-        serves. No other is passed to another machine."""
+        """Whether a server name could have a tunnel: a node's own name, or an address at this relay,
+        `<name>.<the relay's domain>`, which an edge of any DecentAI with a pass may hold at another machine. No
+        other is forwarded to another machine."""
         suffix = "." + self.relay.config.domain
         if host.endswith(suffix):
-            return host[:-len(suffix)] in self.deployments.names
+            return NAME.match(host[:-len(suffix)]) is not None
         return NODE.match(host) is not None
 
-    async def pass_on(self, host: str, raw: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    async def forward(self, host: str, raw: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                       peer: str) -> None:
-        """Passes a visitor to one of the homes of the name it asks for, but this machine, the highest score first,
+        """Forwards a visitor to one of the homes of the name it asks for, but this machine, the highest score first,
         on the peer port: a PROXY header with the visitor's address, then its ClientHello as it was read. A home
         that closes before a byte came back from it holds no tunnel either: the next is tried."""
         machines = self.relay.machines

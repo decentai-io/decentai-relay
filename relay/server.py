@@ -1,13 +1,13 @@
 """The relay's public ports.
 
-    :443   the ClientHello's server name is read and the connection passed
-           on unopened: the relay's own name to its control server, a
-           deployment's address to one of its edges' tunnels, a node's own
+    :443   the ClientHello's server name is read and the connection
+           forwarded unopened: the relay's own name to its control server,
+           a deployment's address to one of its edges' tunnels, a node's own
            name to that node's tunnel; anything else closed
     :80    a redirect to https for the same host, and the relay's own
            ACME challenge files, so that its certificate renews by webroot
     :8443  at a relay of several machines, the peer port: the visitors
-           that another machine passes to this one, each after a PROXY
+           that another machine forwards to this one, each after a PROXY
            header, routed to this machine's own tunnels alone (machines.py)
 
 The control server listens on 127.0.0.1 at a port of its own choosing,
@@ -52,8 +52,8 @@ class Config:
     domain: str
     cert: str
     key: str
-    #: The directory of the deployments' roots files, one `<name>.pem` for each (deployments.py).
-    deployments: str = "/deployments"
+    #: The directory of the issuers' certificates that the relay trusts, one file for each (issuers.py).
+    issuers: str = "/issuers"
     public_port: int = 443
     http_port: int = 80
     #: The address the public ports listen on; '' for every address.
@@ -64,7 +64,7 @@ class Config:
     machines: str = ""
     #: This machine's own entry among them.
     machine: str = ""
-    #: The port the machines pass visitors to each other on.
+    #: The port the machines forward visitors to each other on.
     peer_port: int = 8443
 
     @classmethod
@@ -88,7 +88,7 @@ class Config:
             domain=domain,
             cert=env.get("RELAY_CERT") or "",
             key=env.get("RELAY_KEY") or "",
-            deployments=env.get("RELAY_DEPLOYMENTS") or "/deployments",
+            issuers=env.get("RELAY_ISSUERS") or "/issuers",
             public_port=port("RELAY_PUBLIC_PORT", 443),
             http_port=port("RELAY_HTTP_PORT", 80),
             listen=env.get("RELAY_LISTEN") or "",
@@ -105,9 +105,9 @@ class Config:
             if not path or not Path(path).is_file():
                 raise ConfigError(f"{name} names the PEM file of the relay's own "
                                   f"certificate or key; {path or 'none'} was not found")
-        if not Path(self.deployments).is_dir():
-            raise ConfigError(f"RELAY_DEPLOYMENTS names the directory of the deployments' roots files, one "
-                              f"<name>.pem for each; {self.deployments} was not found")
+        if not Path(self.issuers).is_dir():
+            raise ConfigError(f"RELAY_ISSUERS names the directory of the issuers' certificates that the relay "
+                              f"trusts, which `relay issuer` makes; {self.issuers} was not found")
         if self.machines and not self.machine:
             raise ConfigError("RELAY_MACHINE names this machine's own entry in RELAY_MACHINES")
         if self.machine and not self.machines:
@@ -168,9 +168,9 @@ class Relay:
             self._keep(self._read_machines())
             log.info("relay %s: machine %s of %d, peers on :%d", self.config.domain, self.machines.own,
                      len(self.machines.list), self.peer_port)
-        served = sorted(self.control.deployments.names)
-        log.info("relay %s: TLS on :%d, http on :%d, %d deployments served%s", self.config.domain,
-                 self.public_port, self.http_port, len(served), f": {', '.join(served)}" if served else "")
+        trusted = sorted(self.control.issuers.names)
+        log.info("relay %s: TLS on :%d, http on :%d, issuers trusted: %s", self.config.domain,
+                 self.public_port, self.http_port, ", ".join(trusted) or "none yet")
 
     def _keep(self, work: Awaitable[None]) -> None:
         """Runs work for as long as the relay runs, as a task that close() ends."""
@@ -240,8 +240,8 @@ class Relay:
 
     # -- the peer port -------------------------------------------------
     async def peer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """A visitor that another machine passed to this one: its address in a PROXY header, then its ClientHello.
-        It goes to a tunnel that this machine holds, or nowhere."""
+        """A visitor that another machine forwarded to this one: its address in a PROXY header, then its
+        ClientHello. It goes to a tunnel that this machine holds, or nowhere."""
         machine = address(writer)
         try:
             peer = await asyncio.wait_for(read_proxy_header(reader), self.HELLO_SECONDS)
@@ -252,9 +252,9 @@ class Relay:
         except (TimeoutError, EOFError, OSError):
             return
         if not host or host == self.config.domain:
-            log.info("refused %s, passed by %s: the ClientHello names no tunnel", peer, machine)
+            log.info("refused %s, forwarded by %s: the ClientHello names no tunnel", peer, machine)
             return
-        await self.control.open_stream(host, raw, reader, writer, peer, passed=True)
+        await self.control.open_stream(host, raw, reader, writer, peer, forwarded=True)
 
     async def _to_control(self, raw: bytes, reader: asyncio.StreamReader,
                           writer: asyncio.StreamWriter, peer: str) -> None:

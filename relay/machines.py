@@ -1,5 +1,5 @@
 """A relay of several machines: the list of them, each key's homes, and the header on the peer port
-(docs/protocol.md, section 8).
+(docs/protocol.md, section 9).
 
 Every machine serves the same relay domain. Each node's tunnels are held at its two homes, which every machine
 works out the same from the list alone, so nothing is shared but the list:
@@ -9,7 +9,7 @@ works out the same from the list alone, so nothing is shared but the list:
     machines.homes("sandbox-3f9c….sandbox.decentai")    the two machines with the highest score, as host:port
     machines.is_home(key)                        whether this machine is one of them
 
-A visitor that reaches a machine that holds no tunnel for its name is passed to a home on the peer port: a PROXY
+A visitor that reaches a machine that holds no tunnel for its name is forwarded to a home on the peer port: a PROXY
 protocol version 2 header with the visitor's address, then the visitor's bytes from its ClientHello on.
 """
 

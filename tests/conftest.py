@@ -1,10 +1,11 @@
-"""The relay's tests: a real relay on ports of its own choosing, real nodes of throwaway deployments, a server at
-home behind each, and a throwaway public CA for the relay's own certificate.
+"""The relay's tests: a real relay on ports of its own choosing, with an issuer of its own; real nodes of throwaway
+deployments, each with a pass from that issuer; a server at home behind each; and a throwaway public CA for the
+relay's own certificate.
 
     python -m pytest tests -q
 
 The relay's domain is `localhost`, so that a node finds the relay by its name with no DNS of its own; visitors
-connect to 127.0.0.1 and name a node, or `<deployment>.localhost`, in their SNI.
+connect to 127.0.0.1 and name a node, or `<name>.localhost`, in their SNI.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from relay.passes import issue, make_issuer  # noqa: E402
 from relay.server import Config, Relay  # noqa: E402
 
 DOMAIN = "localhost"
@@ -86,10 +88,34 @@ class PKI:
 
 
 class Node:
-    """A node's certificate and key, as its deployment's registrar would sign them."""
+    """A node's certificate and key, as its deployment's registrar would sign them. What it shows the relay is its
+    certificate, its signing certificate, and its deployment's pass as it is when the node connects."""
 
-    def __init__(self, cert: str, key: str, name: str, kind: str):
-        self.cert, self.key, self.name, self.kind = cert, key, name, kind
+    def __init__(self, deployment: "Deployment", leaf: bytes, key: str, name: str, kind: str, number: int,
+                 root: int = 0):
+        self.deployment, self.leaf, self.key, self.name, self.kind = deployment, leaf, key, name, kind
+        self.number, self.root = number, root
+
+    @property
+    def cert(self) -> str:
+        """The file of what it shows, written anew each time from its deployment's current pass."""
+        shown = self.deployment.folder / f"node{self.number}.pem"
+        signing = self.deployment.signings[self.root][0]
+        shown.write_bytes(self.leaf + signing.public_bytes(_PEM) + self.deployment.pass_text.encode())
+        return str(shown)
+
+
+def issuer_of(folder: Path) -> tuple[bytes, bytes]:
+    """The issuer of the relays started in `folder`, made by `relay issuer`'s own code the first time: its
+    certificate and key, the certificate also in the relays' issuers directory."""
+    certificate, key = folder / "issuer.pem", folder / "issuer-key.pem"
+    if not certificate.exists():
+        made, private = make_issuer(DOMAIN)
+        certificate.write_bytes(made)
+        key.write_bytes(private)
+        (folder / "issuers").mkdir(exist_ok=True)
+        (folder / "issuers" / "issuer.pem").write_bytes(made)
+    return certificate.read_bytes(), key.read_bytes()
 
 
 class Deployment:
@@ -106,11 +132,20 @@ class Deployment:
         self.roots = [self._root(key, f"{label} root {number}") for number, key in enumerate(self.root_keys, 1)]
         self.roots_file = self.folder / "roots.pem"
         self.roots_file.write_bytes(b"".join(root.public_bytes(_PEM) for root in self.roots))
-        self.signing_key = ed25519.Ed25519PrivateKey.generate()
-        self.signing = (
+        #: A signing certificate under each root, and its key: the first signs, the second only once the deployment
+        #: moved to its backup root.
+        self.signings = [self._signing(number) for number in range(2)]
+        self.signing, self.signing_key = self.signings[0]
+        self.made = 0
+        #: Its pass from a relay's issuer, as PEM: none until it gets one.
+        self.pass_text = ""
+
+    def _signing(self, root: int) -> tuple[x509.Certificate, ed25519.Ed25519PrivateKey]:
+        key = ed25519.Ed25519PrivateKey.generate()
+        certificate = (
             x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"{label} signing")]))
-            .issuer_name(self.roots[0].subject).public_key(self.signing_key.public_key())
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"{self.label} signing {root + 1}")]))
+            .issuer_name(self.roots[root].subject).public_key(key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(_now() - datetime.timedelta(minutes=5))
             .not_valid_after(_now() + datetime.timedelta(days=1))
@@ -120,12 +155,11 @@ class Deployment:
             .add_extension(x509.NameConstraints(
                 permitted_subtrees=[x509.DNSName(f"{kind}.decentai") for kind in self.KINDS],
                 excluded_subtrees=None), critical=True)
-            .add_extension(x509.SubjectKeyIdentifier.from_public_key(self.signing_key.public_key()),
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.root_keys[root].public_key()),
                            critical=False)
-            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.root_keys[0].public_key()),
-                           critical=False)
-            .sign(self.root_keys[0], None))
-        self.made = 0
+            .sign(self.root_keys[root], None))
+        return certificate, key
 
     @staticmethod
     def _root(key: ed25519.Ed25519PrivateKey, name: str) -> x509.Certificate:
@@ -141,9 +175,10 @@ class Deployment:
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .sign(key, None))
 
-    def node(self, kind: str, seconds: float = 86400.0, name: str = "") -> Node:
-        """A node of `kind` whose certificate ends in `seconds`. `name` gives it another node's name instead of
-        its own: a certificate the relay refuses."""
+    def node(self, kind: str, seconds: float = 86400.0, name: str = "", root: int = 0) -> Node:
+        """A node of `kind` whose certificate ends in `seconds`, signed under its first root, or its second with
+        `root=1`. `name` gives it another node's name instead of its own: a certificate the relay refuses."""
+        signing, signing_key = self.signings[root]
         self.made += 1
         key = ed25519.Ed25519PrivateKey.generate()
         raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -152,26 +187,24 @@ class Deployment:
         certificate = (
             x509.CertificateBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
-            .issuer_name(self.signing.subject).public_key(key.public_key())
+            .issuer_name(signing.subject).public_key(key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(_now() - datetime.timedelta(minutes=5))
             .not_valid_after(_now() + datetime.timedelta(seconds=seconds))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(x509.SubjectAlternativeName([x509.DNSName(name), x509.DNSName(f"{kind}.decentai")]),
                            critical=False)
-            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.signing_key.public_key()),
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signing_key.public_key()),
                            critical=False)
-            .sign(self.signing_key, None))
-        cert = self.folder / f"node{self.made}.pem"
-        cert.write_bytes(certificate.public_bytes(_PEM) + self.signing.public_bytes(_PEM))
+            .sign(signing_key, None))
         private = self.folder / f"node{self.made}.key"
         private.write_bytes(key.private_bytes(_PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-        return Node(str(cert), str(private), name, kind)
+        return Node(self, certificate.public_bytes(_PEM), str(private), name, kind, self.made, root)
 
-    def serve(self, relay_folder: Path, name: str) -> None:
-        """Has the relay serve this deployment, as `name`: its roots file in the relay's deployments directory."""
-        (relay_folder / "deployments").mkdir(exist_ok=True)
-        (relay_folder / "deployments" / f"{name}.pem").write_bytes(self.roots_file.read_bytes())
+    def get_pass(self, relay_folder: Path, name: str, days: int = 365) -> str:
+        """A pass from the issuer of the relays in `relay_folder`, as `name`, which its nodes show from then on."""
+        self.pass_text = issue(*issuer_of(relay_folder), self.roots_file.read_bytes(), name, days)
+        return self.pass_text
 
 
 @pytest.fixture
@@ -186,14 +219,14 @@ def acme(tmp_path) -> Deployment:
 
 async def start_relay(pki: PKI, folder: Path, **changes) -> Relay:
     cert, key, _ = pki.issue(DOMAIN)
-    (folder / "deployments").mkdir(exist_ok=True)
-    config = Config(domain=DOMAIN, cert=cert, key=key, deployments=str(folder / "deployments"),
+    issuer_of(folder)
+    config = Config(domain=DOMAIN, cert=cert, key=key, issuers=str(folder / "issuers"),
                     public_port=0, http_port=0, listen="127.0.0.1", acme=str(folder / "acme"))
     for name, value in changes.items():
         setattr(config, name, value)
     config.check()
     relay = Relay(config)
-    relay.control.DEPLOYMENTS_CHECK_SECONDS = 0.0
+    relay.control.ISSUERS_CHECK_SECONDS = 0.0
     await relay.start()
     return relay
 
@@ -244,7 +277,7 @@ class Tunnel:
 
     async def start(self) -> "Tunnel":
         reader, self.writer = await control(self.relay, self.pki, self.node)
-        self.ready = await ask(reader, self.writer, {"op": "salam", "v": 2, "names": [self.node.name]})
+        self.ready = await ask(reader, self.writer, {"op": "salam", "v": 3, "names": [self.node.name]})
         assert self.ready.get("op") == "ready", self.ready
         self.task = asyncio.ensure_future(self._serve(reader))
         return self
@@ -259,7 +292,7 @@ class Tunnel:
 
     async def _join(self, stream: str) -> None:
         reader, writer = await control(self.relay, self.pki, self.node)
-        writer.write(json.dumps({"op": "join", "v": 2, "stream": stream}).encode() + b"\n")
+        writer.write(json.dumps({"op": "join", "v": 3, "stream": stream}).encode() + b"\n")
         await writer.drain()
         home_reader, home_writer = await asyncio.open_connection("127.0.0.1", self.home_port)
         from relay.streams import splice

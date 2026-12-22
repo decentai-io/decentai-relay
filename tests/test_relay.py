@@ -24,7 +24,7 @@ async def closed_quickly(port: int, sni: str, pki) -> bool:
 
 def test_a_visitor_reaches_a_node_by_its_name_through_tls_the_relay_cannot_read(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox = acme.node("sandbox")
         home = await Home(pki, sandbox.name).start()
@@ -45,7 +45,7 @@ def test_a_visitor_reaches_a_node_by_its_name_through_tls_the_relay_cannot_read(
 
 def test_an_edge_is_given_its_deployments_address_and_takes_what_comes_for_it(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         homes = [await Home(pki, f"acme.{DOMAIN}").start() for _ in range(2)]
         edges = [await Tunnel(relay, pki, acme.node("edge"), home.port).start() for home in homes]
@@ -71,11 +71,11 @@ def test_an_edge_is_given_its_deployments_address_and_takes_what_comes_for_it(pk
 
 def test_a_connection_without_a_node_certificate_gets_nothing(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         try:
             reader, writer = await control(relay, pki, None)
-            assert await ask(reader, writer, {"op": "salam", "v": 2, "names": ["x"]}) == {}
+            assert await ask(reader, writer, {"op": "salam", "v": 3, "names": ["x"]}) == {}
             writer.close()
             assert not relay.control.tunnels
         finally:
@@ -84,15 +84,15 @@ def test_a_connection_without_a_node_certificate_gets_nothing(pki, acme, tmp_pat
     run(scenario())
 
 
-def test_a_node_of_a_deployment_the_relay_doesnt_serve_gets_nothing(pki, acme, tmp_path):
+def test_a_node_without_a_pass_gets_nothing(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
-        other = Deployment(tmp_path, "other")
+        acme.get_pass(tmp_path, "acme")
+        other = Deployment(tmp_path, "other")  # no pass
         relay = await start_relay(pki, tmp_path)
         try:
             node = other.node("sandbox")
             reader, writer = await control(relay, pki, node)
-            assert await ask(reader, writer, {"op": "salam", "v": 2, "names": [node.name]}) == {}
+            assert await ask(reader, writer, {"op": "salam", "v": 3, "names": [node.name]}) == {}
             writer.close()
             assert not relay.control.tunnels
         finally:
@@ -101,28 +101,32 @@ def test_a_node_of_a_deployment_the_relay_doesnt_serve_gets_nothing(pki, acme, t
     run(scenario())
 
 
-def test_a_deployment_is_served_and_taken_away_without_a_restart(pki, acme, tmp_path):
+def test_an_issuer_is_trusted_and_taken_away_without_a_restart(pki, acme, tmp_path):
     async def scenario():
         relay = await start_relay(pki, tmp_path)
+        acme.get_pass(tmp_path, "acme")
         sandbox = acme.node("sandbox")
         home = await Home(pki, sandbox.name).start()
+        trusted = tmp_path / "issuers" / "issuer.pem"
+        kept = trusted.read_bytes()
         try:
-            reader, writer = await control(relay, pki, sandbox)
-            assert await ask(reader, writer, {"op": "salam", "v": 2, "names": [sandbox.name]}) == {}
-            writer.close()
-
-            acme.serve(tmp_path, "acme")
             tunnel = await Tunnel(relay, pki, sandbox, home.port).start()
             assert (await visit(relay.public_port, sandbox.name, pki))[0] == b"home saw: hello\n"
 
-            (tmp_path / "deployments" / "acme.pem").unlink()
+            trusted.unlink()
             relay.control.refresh()
             await until(lambda: sandbox.name not in relay.control.tunnels, "its tunnel is closed")
-            # Its roots are still believed by TLS, but the relay serves it no longer.
+            # TLS still believes the issuer, but the relay trusts it no longer.
             reader, writer = await control(relay, pki, sandbox)
-            answer = await ask(reader, writer, {"op": "salam", "v": 2, "names": [sandbox.name]})
-            assert answer["op"] == "error" and "serves no deployment" in answer["error"]
+            answer = await ask(reader, writer, {"op": "salam", "v": 3, "names": [sandbox.name]})
+            assert answer == {"op": "error", "error": "this relay no longer trusts the issuer of that pass"}
             writer.close()
+            tunnel.close()
+
+            trusted.write_bytes(kept)  # and back: its nodes are let in again
+            relay.control.refresh()
+            tunnel = await Tunnel(relay, pki, sandbox, home.port).start()
+            assert (await visit(relay.public_port, sandbox.name, pki))[0] == b"home saw: hello\n"
             tunnel.close()
         finally:
             home.close()
@@ -134,13 +138,13 @@ def test_a_deployment_is_served_and_taken_away_without_a_restart(pki, acme, tmp_
 @pytest.mark.parametrize("names", [[], ["other.sandbox.decentai"], "one", None])
 def test_a_tunnel_carries_its_own_name_alone(pki, acme, tmp_path, names):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox = acme.node("sandbox")
         try:
             reader, writer = await control(relay, pki, sandbox)
             asked = [*names, sandbox.name] if isinstance(names, list) and names else names
-            answer = await ask(reader, writer, {"op": "salam", "v": 2, "names": asked})
+            answer = await ask(reader, writer, {"op": "salam", "v": 3, "names": asked})
             assert answer["op"] == "error" and "its own name alone" in answer["error"]
             writer.close()
             assert not relay.control.tunnels
@@ -153,13 +157,13 @@ def test_a_tunnel_carries_its_own_name_alone(pki, acme, tmp_path, names):
 def test_a_certificate_whose_name_isnt_its_keys_is_refused(pki, acme, tmp_path):
     """Another deployment's registrar could sign any name: the relay believes only a name that is its key's."""
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         stolen = acme.node("sandbox").name
         thief = acme.node("sandbox", name=stolen)
         try:
             reader, writer = await control(relay, pki, thief)
-            answer = await ask(reader, writer, {"op": "salam", "v": 2, "names": [stolen]})
+            answer = await ask(reader, writer, {"op": "salam", "v": 3, "names": [stolen]})
             assert answer == {"op": "error", "error": "the certificate's name doesn't fit its key"}
             writer.close()
         finally:
@@ -171,12 +175,13 @@ def test_a_certificate_whose_name_isnt_its_keys_is_refused(pki, acme, tmp_path):
 @pytest.mark.parametrize("message, words", [
     ({"op": "hello", "v": 1, "name": "k3x9", "secret": "s"}, "begins with salam or join"),
     ({"op": "register", "key": ""}, "begins with salam or join"),
-    ({"op": "salam", "v": 1}, "speaks version 2"),
-    ({"op": "join", "stream": "s1"}, "speaks version 2"),
+    ({"op": "salam", "v": 1}, "speaks version 3"),
+    ({"op": "salam", "v": 2, "names": []}, "speaks version 3"),
+    ({"op": "join", "stream": "s1"}, "speaks version 3"),
 ])
 def test_what_an_older_node_says_is_refused_with_why(pki, acme, tmp_path, message, words):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         try:
             reader, writer = await control(relay, pki, acme.node("sandbox"))
@@ -191,17 +196,17 @@ def test_what_an_older_node_says_is_refused_with_why(pki, acme, tmp_path, messag
 
 def test_only_the_node_a_stream_was_opened_to_may_join_it(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox, other = acme.node("sandbox"), acme.node("sandbox")
         reader, writer = await control(relay, pki, sandbox)
-        assert (await ask(reader, writer, {"op": "salam", "v": 2, "names": [sandbox.name]}))["op"] == "ready"
+        assert (await ask(reader, writer, {"op": "salam", "v": 3, "names": [sandbox.name]}))["op"] == "ready"
         visiting = asyncio.ensure_future(visit(relay.public_port, sandbox.name, pki))
         try:
             opened = (await asyncio.wait_for(reader.readline(), 5)).decode()
             stream = __import__("json").loads(opened)["stream"]
             join_reader, join_writer = await control(relay, pki, other)
-            answer = await ask(join_reader, join_writer, {"op": "join", "v": 2, "stream": stream})
+            answer = await ask(join_reader, join_writer, {"op": "join", "v": 3, "stream": stream})
             assert answer == {"op": "error", "error": "no such stream"}
             join_writer.close()
         finally:
@@ -214,7 +219,7 @@ def test_only_the_node_a_stream_was_opened_to_may_join_it(pki, acme, tmp_path):
 
 def test_a_new_salam_of_the_same_node_replaces_its_tunnel(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox = acme.node("sandbox")
         home = await Home(pki, sandbox.name).start()
@@ -234,7 +239,7 @@ def test_a_new_salam_of_the_same_node_replaces_its_tunnel(pki, acme, tmp_path):
 
 def test_a_tunnel_is_closed_when_its_certificate_ends(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox = acme.node("sandbox", seconds=3)
         home = await Home(pki, sandbox.name).start()
@@ -256,12 +261,12 @@ def test_the_relay_pings_and_drops_a_silent_tunnel(pki, acme, tmp_path, monkeypa
     monkeypatch.setattr(Control, "SILENT_SECONDS", 0.6)
 
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox = acme.node("sandbox")
         reader, writer = await control(relay, pki, sandbox)
         try:
-            assert (await ask(reader, writer, {"op": "salam", "v": 2, "names": [sandbox.name]}))["op"] == "ready"
+            assert (await ask(reader, writer, {"op": "salam", "v": 3, "names": [sandbox.name]}))["op"] == "ready"
             assert (await asyncio.wait_for(reader.readline(), 2)) == b'{"op":"ping"}\n'
             await until(lambda: sandbox.name not in relay.control.tunnels, "a silent tunnel is dropped")
         finally:
@@ -273,7 +278,7 @@ def test_the_relay_pings_and_drops_a_silent_tunnel(pki, acme, tmp_path, monkeypa
 
 def test_an_unknown_name_or_no_tunnel_is_closed_and_the_relay_carries_on(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         try:
             assert await closed_quickly(relay.public_port, "nobody.example.org", pki)
@@ -296,12 +301,12 @@ def test_a_join_not_made_in_time_closes_the_visitor(pki, acme, tmp_path, monkeyp
     monkeypatch.setattr(Control, "JOIN_SECONDS", 0.3)
 
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         relay = await start_relay(pki, tmp_path)
         sandbox = acme.node("sandbox")
         reader, writer = await control(relay, pki, sandbox)
         try:
-            assert (await ask(reader, writer, {"op": "salam", "v": 2, "names": [sandbox.name]}))["op"] == "ready"
+            assert (await ask(reader, writer, {"op": "salam", "v": 3, "names": [sandbox.name]}))["op"] == "ready"
             assert await closed_quickly(relay.public_port, sandbox.name, pki)
             assert not relay.control.pending
         finally:
@@ -348,32 +353,37 @@ def test_the_configuration_comes_from_the_environment(pki, tmp_path):
     from relay.server import Config, ConfigError
 
     cert, key, _ = pki.issue(DOMAIN)
-    (tmp_path / "deployments").mkdir()
+    (tmp_path / "issuers").mkdir()
     config = Config.from_environment({"RELAY_DOMAIN": "Relay.Example.NET.", "RELAY_CERT": cert, "RELAY_KEY": key,
-                                      "RELAY_DEPLOYMENTS": str(tmp_path / "deployments"),
+                                      "RELAY_ISSUERS": str(tmp_path / "issuers"),
                                       "RELAY_PUBLIC_PORT": "8443", "RELAY_HTTP_PORT": "8080"})
-    assert (config.domain, config.public_port, config.http_port, config.deployments, config.acme) == \
-        ("relay.example.net", 8443, 8080, str(tmp_path / "deployments"), "/data/acme")
+    assert (config.domain, config.public_port, config.http_port, config.issuers, config.acme) == \
+        ("relay.example.net", 8443, 8080, str(tmp_path / "issuers"), "/data/acme")
     for wrong in ({}, {"RELAY_DOMAIN": "relay.example.net"},
                   {"RELAY_DOMAIN": "r.example", "RELAY_CERT": cert, "RELAY_KEY": key,
-                   "RELAY_DEPLOYMENTS": str(tmp_path / "none")},
+                   "RELAY_ISSUERS": str(tmp_path / "none")},
                   {"RELAY_DOMAIN": "r.example", "RELAY_CERT": cert, "RELAY_KEY": key,
-                   "RELAY_DEPLOYMENTS": str(tmp_path / "deployments"), "RELAY_PUBLIC_PORT": "https"}):
+                   "RELAY_ISSUERS": str(tmp_path / "issuers"), "RELAY_PUBLIC_PORT": "https"}):
         with pytest.raises(ConfigError):
             Config.from_environment(wrong)
 
 
-def test_a_file_that_isnt_a_deployments_roots_is_passed_over(acme, tmp_path):
-    from relay.deployments import Deployments
+def test_a_file_that_isnt_an_issuer_of_this_relay_is_passed_over(acme, tmp_path):
+    from cryptography.hazmat.primitives.serialization import Encoding
 
-    folder = tmp_path / "deployments"
+    from relay.issuers import Issuers
+    from relay.passes import make_issuer
+
+    folder = tmp_path / "issuers"
     folder.mkdir()
-    acme.serve(tmp_path, "acme")
-    acme.serve(tmp_path, "twin")  # the same roots under a second name
-    acme.serve(tmp_path, "Bad_Name")
-    (folder / "one.pem").write_text(acme.roots_file.read_text().split("-----END CERTIFICATE-----")[0])
-    (folder / "notes.txt").write_text("not a deployment")
-    deployments = Deployments(str(folder))
-    assert deployments.load() is True
-    assert deployments.names == {"acme"}
-    assert deployments.load() is False  # nothing changed since
+    ours, _ = make_issuer(DOMAIN)
+    (folder / "ours.pem").write_bytes(ours)
+    (folder / "another-relays.pem").write_bytes(make_issuer("relay.example.net")[0])
+    (folder / "two.pem").write_bytes(ours + make_issuer(DOMAIN)[0])
+    (folder / "a-root.pem").write_bytes(acme.roots[0].public_bytes(Encoding.PEM))  # an authority, but no issuer
+    (folder / "broken.pem").write_text("not a certificate")
+    (folder / "notes.txt").write_bytes(make_issuer(DOMAIN)[0])  # not a .pem
+    issuers = Issuers(str(folder), DOMAIN)
+    assert issuers.load() is True
+    assert issuers.names == {"ours.pem"}
+    assert issuers.load() is False  # nothing changed since

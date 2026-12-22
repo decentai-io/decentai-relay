@@ -1,5 +1,5 @@
-"""A relay of several machines (docs/protocol.md, section 8): homes, tunnels held at them, visitors passed to them on
-the peer port, and the list changing. The machines are relays on 127.0.0.1, .2 and .3, at the same ports."""
+"""A relay of several machines (docs/protocol.md, section 9): homes, tunnels held at them, visitors forwarded to them
+on the peer port, and the list changing. The machines are relays on 127.0.0.1, .2 and .3, at the same ports."""
 
 from __future__ import annotations
 
@@ -92,9 +92,9 @@ def test_the_machines_come_from_the_environment(pki, tmp_path):
     from relay.server import Config, ConfigError
 
     cert, key, _ = pki.issue(DOMAIN)
-    (tmp_path / "deployments").mkdir()
+    (tmp_path / "issuers").mkdir()
     base = {"RELAY_DOMAIN": "relay.example.net", "RELAY_CERT": cert, "RELAY_KEY": key,
-            "RELAY_DEPLOYMENTS": str(tmp_path / "deployments")}
+            "RELAY_ISSUERS": str(tmp_path / "issuers")}
     one = Config.from_environment(base)
     assert (one.machines, one.machine, one.peer_port) == ("", "", 8443)
     several = Config.from_environment({**base, "RELAY_MACHINES": "relay-machines.internal",
@@ -124,7 +124,7 @@ class Machine:
 
 async def start_machines(pki, folder, count: int = 3) -> dict[str, Machine]:
     """`count` machines of one relay, by their addresses: each a relay at its own loopback address, all at the same
-    public port and peer port, sharing one deployments directory."""
+    public port and peer port, sharing one issuers directory."""
     public, peers = free_port(), free_port()
     addresses = [f"127.0.0.{number}:{public}" for number in range(1, count + 1)]
     machines = {}
@@ -149,7 +149,7 @@ async def connect(machine: Machine, pki, node):
 
 
 def salam(node, follows: bool = True) -> dict:
-    message = {"op": "salam", "v": 2, "names": [node.name]}
+    message = {"op": "salam", "v": 3, "names": [node.name]}
     if follows:
         message["follows_homes"] = True
     return message
@@ -199,7 +199,7 @@ class Follower:
         from relay.streams import splice
 
         reader, writer = await connect(self.machines[address], self.pki, self.node)
-        writer.write(json.dumps({"op": "join", "v": 2, "stream": stream}).encode() + b"\n")
+        writer.write(json.dumps({"op": "join", "v": 3, "stream": stream}).encode() + b"\n")
         await writer.drain()
         home_reader, home_writer = await asyncio.open_connection("127.0.0.1", self.home_port)
         await splice(reader, writer, home_reader, home_writer)
@@ -213,7 +213,7 @@ class Follower:
 
 def test_a_node_that_doesnt_follow_its_homes_is_refused(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         try:
             sandbox = acme.node("sandbox")
@@ -230,7 +230,7 @@ def test_a_node_that_doesnt_follow_its_homes_is_refused(pki, acme, tmp_path):
 
 def test_a_node_is_told_its_homes_and_holds_a_tunnel_at_each(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         sandbox = acme.node("sandbox")
         homes = homes_of(sandbox.name, list(machines))
@@ -253,7 +253,7 @@ def test_a_node_is_told_its_homes_and_holds_a_tunnel_at_each(pki, acme, tmp_path
 
 def test_a_visitor_at_any_machine_reaches_the_node_through_tls_no_machine_can_read(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         sandbox = acme.node("sandbox")
         home = await Home(pki, sandbox.name).start()
@@ -271,7 +271,7 @@ def test_a_visitor_at_any_machine_reaches_the_node_through_tls_no_machine_can_re
 
 def test_a_deployments_edges_share_their_homes_and_its_address_is_reached_from_any_machine(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         homes = [await Home(pki, f"acme.{DOMAIN}").start() for _ in range(2)]
         edges = [await Follower(machines, pki, acme.node("edge"), home.port).start(next(iter(machines)))
@@ -291,9 +291,9 @@ def test_a_deployments_edges_share_their_homes_and_its_address_is_reached_from_a
     run(scenario())
 
 
-def test_a_visitor_passed_to_a_home_that_holds_no_tunnel_is_passed_to_the_next(pki, acme, tmp_path):
+def test_a_visitor_forwarded_to_a_home_that_holds_no_tunnel_is_forwarded_to_the_next(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         sandbox = acme.node("sandbox")
         homes = homes_of(sandbox.name, list(machines))
@@ -310,16 +310,16 @@ def test_a_visitor_passed_to_a_home_that_holds_no_tunnel_is_passed_to_the_next(p
     run(scenario())
 
 
-def test_a_name_held_nowhere_is_closed_and_a_passed_visitor_is_never_passed_again(pki, acme, tmp_path):
+def test_a_name_held_nowhere_is_closed_and_a_forwarded_visitor_is_never_forwarded_again(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         nobody = acme.node("sandbox").name
         try:
             for machine in machines.values():
                 with pytest.raises((ConnectionError, OSError, EOFError, asyncio.IncompleteReadError)):
                     await visit(machine.port, nobody, pki, host=machine.host)
-            # straight to a home's peer port, which holds no tunnel for it: closed there, not passed on
+            # straight to a home's peer port, which holds no tunnel for it: closed there, not forwarded
             first = machines[homes_of(nobody, list(machines))[0]]
             reader, writer = await asyncio.open_connection(first.host, first.relay.peer_port)
             hello = await hello_for(nobody)
@@ -336,7 +336,7 @@ def test_a_name_held_nowhere_is_closed_and_a_passed_visitor_is_never_passed_agai
 
 def test_when_the_list_changes_the_tunnels_are_told_their_homes_and_moved(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
         addresses = list(machines)
         lost = addresses[0]
@@ -380,30 +380,32 @@ async def hello_for(name: str) -> bytes:
     return outgoing.read()
 
 
-def test_a_name_that_no_tunnel_could_carry_is_closed_and_never_passed(pki, acme, tmp_path):
+def test_a_name_that_no_tunnel_could_carry_is_closed_and_never_forwarded(pki, acme, tmp_path):
     async def scenario():
-        acme.serve(tmp_path, "acme")
+        acme.get_pass(tmp_path, "acme")
         machines = await start_machines(pki, tmp_path)
-        passed = []
+        forwarded = []
         for machine in machines.values():
-            original = machine.relay.control.pass_on
+            original = machine.relay.control.forward
 
-            async def pass_on(host, *rest, original=original):
-                passed.append(host)
+            async def forward(host, *rest, original=original):
+                forwarded.append(host)
                 await original(host, *rest)
 
-            machine.relay.control.pass_on = pass_on
+            machine.relay.control.forward = forward
         try:
             for machine in machines.values():
-                for name in ("www.example.com", f"other.{DOMAIN}", "sandbox-1234.sandbox.decentai"):
+                for name in ("www.example.com", f"a.b.{DOMAIN}", f"-a.{DOMAIN}", "sandbox-1234.sandbox.decentai"):
                     with pytest.raises((ConnectionError, OSError, EOFError, asyncio.IncompleteReadError)):
                         await visit(machine.port, name, pki, host=machine.host)
-            assert passed == []
-            nobody = acme.node("sandbox").name  # a node's name, and the deployment's address: those are passed
-            for name in (nobody, f"acme.{DOMAIN}"):
+            assert forwarded == []
+            # A node's name, and any name at the relay, which an edge of any DecentAI with a pass may hold at
+            # another machine: those are forwarded.
+            nobody = acme.node("sandbox").name
+            for name in (nobody, f"acme.{DOMAIN}", f"other.{DOMAIN}"):
                 with pytest.raises((ConnectionError, OSError, EOFError, asyncio.IncompleteReadError)):
                     await visit(next(iter(machines.values())).port, name, pki, host="127.0.0.1")
-            assert passed == [nobody, f"acme.{DOMAIN}"]
+            assert forwarded == [nobody, f"acme.{DOMAIN}", f"other.{DOMAIN}"]
         finally:
             await close_all(machines)
 
