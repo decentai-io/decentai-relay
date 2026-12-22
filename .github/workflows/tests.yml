@@ -18,7 +18,7 @@ jobs:
           python-version: "3.14"
       - name: The relay, end to end
         run: |
-          pip install --quiet pytest cryptography==46.0.3
+          pip install --quiet pytest cryptography==51.0.1
           python -m pytest tests -q
       - name: The setup script
         run: shellcheck deploy/setup.sh

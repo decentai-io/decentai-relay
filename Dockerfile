@@ -10,7 +10,7 @@
 # relay reads the path that TLS checked a node's certificate by.
 FROM python:3.14-alpine
 
-RUN pip install --no-cache-dir cryptography==46.0.3 \
+RUN pip install --no-cache-dir cryptography==51.0.1 \
     && addgroup -S -g 10001 relay \
     && adduser -S -D -H -u 10001 -G relay relay \
     && mkdir -p /data/acme /issuers \
