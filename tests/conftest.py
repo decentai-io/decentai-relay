@@ -120,7 +120,7 @@ def issuer_of(folder: Path) -> tuple[bytes, bytes]:
 
 class Deployment:
     """A throwaway DecentAI deployment: its two roots, its signing certificate, and the nodes it signs, made the
-    way a registrar makes them (two names, an id that is the hash of the node's Ed25519 key)."""
+    way a registrar makes them (an id that is the hash of the node's Ed25519 key, its kind, and its pool if any)."""
 
     KINDS = ("api", "runtime", "sandbox", "edge")
 
@@ -175,9 +175,11 @@ class Deployment:
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .sign(key, None))
 
-    def node(self, kind: str, seconds: float = 86400.0, name: str = "", root: int = 0) -> Node:
+    def node(self, kind: str, seconds: float = 86400.0, name: str = "", root: int = 0,
+             more: tuple[str, ...] = ()) -> Node:
         """A node of `kind` whose certificate ends in `seconds`, signed under its first root, or its second with
-        `root=1`. `name` gives it another node's name instead of its own: a certificate the relay refuses."""
+        `root=1`. `name` gives it another node's name instead of its own: a certificate the relay refuses.
+        `more` are the names that its certificate has beside its own and its kind's, such as its pool's."""
         signing, signing_key = self.signings[root]
         self.made += 1
         key = ed25519.Ed25519PrivateKey.generate()
@@ -192,7 +194,8 @@ class Deployment:
             .not_valid_before(_now() - datetime.timedelta(minutes=5))
             .not_valid_after(_now() + datetime.timedelta(seconds=seconds))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName(name), x509.DNSName(f"{kind}.decentai")]),
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(each)
+                                                        for each in (name, f"{kind}.decentai", *more)]),
                            critical=False)
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signing_key.public_key()),
                            critical=False)

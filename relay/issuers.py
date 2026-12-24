@@ -13,7 +13,8 @@ A node proves itself by its own certificate, signed by its deployment's signing 
 roots, which its pass certifies, which an issuer signed. TLS checks that path, its dates and its name constraints.
 `node_of` then checks what TLS doesn't: that the issuer is one of the relay's now, that the pass names one address of
 this relay, and that the certificate's name is the node's own, `<kind>-<id>.<kind>.decentai`, with an id that is the
-hash of its public key. So no other deployment can ever hold that name, whatever its own roots sign.
+hash of its public key. So no other deployment can ever hold that name, whatever its own roots sign. Its pool, which
+a certificate may name as well, is its deployment's own matter: the relay reads nothing from it.
 """
 
 from __future__ import annotations
@@ -36,6 +37,9 @@ log = logging.getLogger("relay")
 
 #: A node's own name: `<kind>-<the first 32 hex digits of the SHA-256 of its public key>.<kind>.decentai`.
 NODE = re.compile(r"^(?P<kind>[a-z][a-z0-9]{0,29})-(?P<hash>[0-9a-f]{32})\.(?P=kind)\.decentai$")
+#: The name of a node's pool in its certificate, which only a node of a pool other than `default` has:
+#: `<pool>.pool.<kind>.decentai`, with the pool's name as the engine allows it.
+POOL = re.compile(r"[a-z0-9-]{1,50}\.pool\.(?P<kind>[a-z][a-z0-9]{0,29})\.decentai")
 #: An Ed25519 public key as a certificate holds it (RFC 8410): its algorithm, and then its 32 bytes.
 ED25519_KEY = bytes.fromhex("302a300506032b6570032100")
 
@@ -157,9 +161,11 @@ class Issuers:
         shown = connection.getpeercert() or {}
         names = [value for kind, value in shown.get("subjectAltName", ()) if kind == "DNS"]
         nodes = [match for name in names if (match := NODE.match(name))]
-        if len(names) != 2 or len(nodes) != 1 or f"{nodes[0]['kind']}.decentai" not in names:
-            raise Refused("the certificate isn't a node's: it has exactly two names, <kind>-<id>.<kind>.decentai "
-                          "and <kind>.decentai")
+        pools = [match for name in names if (match := POOL.fullmatch(name))]
+        if (len(nodes) != 1 or names.count(f"{nodes[0]['kind']}.decentai") != 1 or len(names) != 2 + len(pools)
+                or len(pools) > 1 or any(pool["kind"] != nodes[0]["kind"] for pool in pools)):
+            raise Refused("the certificate isn't a node's: it has the names <kind>-<id>.<kind>.decentai and "
+                          "<kind>.decentai, and <pool>.pool.<kind>.decentai where the node is in a pool, and no other")
         node = nodes[0]
         leaf = bytes(path[0])
         at = leaf.find(ED25519_KEY)

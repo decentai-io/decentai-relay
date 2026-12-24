@@ -172,6 +172,56 @@ def test_a_certificate_whose_name_isnt_its_keys_is_refused(pki, acme, tmp_path):
     run(scenario())
 
 
+@pytest.mark.parametrize("pool", ["acme", "eu-west-1", "7", "p" * 50])
+def test_a_node_of_a_pool_is_reached_by_its_own_name_alone(pki, acme, tmp_path, pool):
+    async def scenario():
+        acme.get_pass(tmp_path, "acme")
+        relay = await start_relay(pki, tmp_path)
+        pool_name = f"{pool}.pool.sandbox.decentai"
+        sandbox = acme.node("sandbox", more=(pool_name,))
+        home = await Home(pki, sandbox.name).start()
+        tunnel = await Tunnel(relay, pki, sandbox, home.port).start()
+        try:
+            assert tunnel.ready == {"op": "ready"}
+            answer, der = await visit(relay.public_port, sandbox.name, pki)
+            assert answer == b"home saw: hello\n" and der == home.der
+            assert list(relay.control.tunnels) == [sandbox.name]
+            assert await closed_quickly(relay.public_port, pool_name, pki)  # nothing is routed by a pool's name
+        finally:
+            tunnel.close()
+            home.close()
+            await relay.close()
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("more", [
+    ("acme.pool.runtime.decentai",),  # another kind's pool, beside the kind that the certificate names
+    ("acme.pool.sandbox.decentai", "other.pool.sandbox.decentai"),  # two pools
+    ("sandbox.decentai",),  # its kind twice
+    ("pool.sandbox.decentai",),  # a pool with no name
+    ("a.b.pool.sandbox.decentai",),
+    ("p" * 51 + ".pool.sandbox.decentai",),
+    ("acme.sandbox.decentai",),  # neither a node's name nor a pool's
+    ("runtime.decentai",),  # two kinds
+])
+def test_a_certificate_with_any_other_name_is_refused(pki, acme, tmp_path, more):
+    async def scenario():
+        acme.get_pass(tmp_path, "acme")
+        relay = await start_relay(pki, tmp_path)
+        node = acme.node("sandbox", more=more)
+        try:
+            reader, writer = await control(relay, pki, node)
+            answer = await ask(reader, writer, {"op": "salam", "v": 3, "names": [node.name]})
+            assert answer["op"] == "error" and "isn't a node's" in answer["error"]
+            writer.close()
+            assert not relay.control.tunnels
+        finally:
+            await relay.close()
+
+    run(scenario())
+
+
 @pytest.mark.parametrize("message, words", [
     ({"op": "hello", "v": 1, "name": "k3x9", "secret": "s"}, "begins with salam or join"),
     ({"op": "register", "key": ""}, "begins with salam or join"),

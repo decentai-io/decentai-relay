@@ -30,8 +30,11 @@ the node's side is the DecentAI engine's `common/nodes/relay_protocol.py`.
   their two DER encodings, concatenated in the order of their bytes, in lower-case hex.
 - **Node.** A DecentAI node, holding a certificate issued by its deployment's signing certificate, which
   is issued by one of the two roots. Its *node name* is `<kind>-<id>.<kind>.decentai`, where `<id>` is the
-  first 32 hex digits of the SHA-256 of its Ed25519 public key. Its certificate carries exactly two DNS
-  names: its node name and `<kind>.decentai`.
+  first 32 hex digits of the SHA-256 of its Ed25519 public key. Its certificate carries two DNS names, its
+  node name and `<kind>.decentai`, and MAY carry a third, its *pool name*, `<pool>.pool.<kind>.decentai`,
+  where `<pool>` is `[a-z0-9-]`, 1 to 50 characters. It carries no other.
+- **Pool.** A group that a deployment puts some of its nodes in, for its own use. A relay gives a pool name
+  no meaning: nothing is routed by it, and a tunnel never carries it.
 - **Edge.** A node of the kind `edge`: the node that people reach a deployment by.
 - **Visitor.** Anything that connects through the relay: another node of the deployment, by the node
   name; or a browser or a phone app, by the deployment's address.
@@ -149,9 +152,9 @@ Control messages travel over TLS 1.3 to the relay domain on port 443.
 - **The relay then checks what path validation does not** (section 7): that the path is exactly four
   certificates; that its last is an issuer the relay trusts now; that the pass, the third, carries exactly
   one DNS name, `<deployment name>.<relay domain>` with a well-formed deployment name, and exactly one
-  `decentai:roots:` URI; that the node's certificate carries exactly the two DNS names of section 1; and
-  that `<id>` is the SHA-256 of the certificate's Ed25519 public key. A connection that fails any of these
-  is refused.
+  `decentai:roots:` URI; that the node's certificate carries the DNS names of section 1 and no other: its
+  node name and `<kind>.decentai`, once each, and at most one pool name, of the same kind; and that `<id>`
+  is the SHA-256 of the certificate's Ed25519 public key. A connection that fails any of these is refused.
 - **Session resumption MUST NOT be used**: every control connection authenticates its node anew.
 
 Messages are JSON objects, one per line, UTF-8, terminated by `\n`. A line MUST NOT exceed 64 KiB. Every
